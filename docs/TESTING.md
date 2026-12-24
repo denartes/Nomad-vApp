@@ -2,32 +2,36 @@
 
 ## Automated
 
-CI is configured to run Android lint, unit-test tasks and `assembleDebug` from
-a clean checkout, then upload the APK and diagnostics. There are currently no
-unit or instrumentation tests, and no successful CI run is claimed. An APK
-build alone does not validate Linux execution. In the investigation environment,
-XML parsing and wrapper startup were checked, but Google Maven resolution
-blocked the Android build.
+CI is configured to run Android lint, ELF parser unit tests and `assembleDebug`
+from a clean checkout, then upload the APK and build diagnostics. A successful
+CI run is not claimed until the workflow reports one. An APK build alone does
+not validate Linux execution. Kotlin sources were compiled against the
+installed API 35 SDK, the NDK native sources built with CMake, and Linux ELF
+assets were cross-built twice with identical hashes in the investigation
+environment. Google Maven resolution blocked the complete Gradle/APK build
+there.
 
 ## Physical-device acceptance
 
-All of the following remain **not tested**, including installation:
+All device-specific results remain **not tested**. The developer should install
+the workflow APK and use its controls directly (no ADB or terminal is needed):
 
-1. Install the debug APK on a stock, locked Galaxy S25 SM-S931B, Android 15,
-   One UI 7, without root or companion applications. Check status and disabled
-   buttons and expand/collapse diagnostics.
-2. After an execution backend exists, provision its verified ARM64 rootfs from
-   the UI; restart the Android app and confirm it persists. From the backend,
-   not Android's shell, capture output and exit codes for `uname -m`,
-   `cat /etc/os-release` and `echo "Hello from Nomad vApp"`. Verify error and
-   stop paths and that no terminal configuration is needed.
-3. After graphics exist, launch Mousepad in the dedicated activity, test touch,
-   physical mouse and keyboard and, where supported, the software keyboard.
-   Stop and relaunch it; repeat after activity recreation and app restart.
-4. Record device build, APK revision, results and diagnostics. Check process
-   cleanup and verify no root, ADB, external display client or unauthenticated
-   network listener is required during normal operation.
+1. Install on stock, locked Galaxy S25 SM-S931B, Android 15, One UI 7. Run All
+   and verify no test prevents later tests from completing. Run individual
+   tests, clear results, copy diagnostics and share diagnostics.
+2. Save diagnostics with APK version and device build. Confirm the environment
+   probe reports API 35, target SDK 35, device properties, ABI, kernel, UID,
+   SELinux context where accessible, paths, `/proc` restrictions and relevant
+   mount entries.
+3. Inspect each test's state, errno, stdout/stderr, exit status and duration.
+   Distinguish `execve` denial from missing interpreter, linker error, missing
+   library, and a process that ran but returned nonzero. A pass for the Android
+   ELF does not prove Linux ELF execution works.
+4. Share the results with the maintainer. No device-specific restriction or
+   working mechanism is confirmed by repository code or CI. Runtime commands,
+   rootfs persistence, GUI, input, stop/relaunch and target acceptance remain
+   future work.
 
 Execution feasibility gates and failure evidence are described in the
-[investigation](TECHNICAL-INVESTIGATION.md). None of these acceptance criteria
-can be inferred from the current status screen.
+[investigation](TECHNICAL-INVESTIGATION.md). Probe results are device evidence,
+not proof of overall runtime or graphical-application acceptance.

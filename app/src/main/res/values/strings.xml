@@ -1,10 +1,8 @@
 <resources>
     <string name="app_name">Nomad vApp</string>
-    <string name="runtime_status">Runtime unavailable — execution on Android 15 is under investigation.</string>
-    <string name="install_runtime">Install runtime</string>
-    <string name="launch_app">Launch test application</string>
-    <string name="stop_app">Stop application</string>
-    <string name="show_diagnostics">Show diagnostics</string>
-    <string name="hide_diagnostics">Hide diagnostics</string>
-    <string name="diagnostics">No runtime or display server is installed. See the project technical investigation for the current blockers.</string>
+    <string name="probe_disclaimer">Feasibility probes only. Results are device-specific; no mechanism is presumed to work. Native experiments are bounded and run off the UI thread.</string>
+    <string name="run_all">Run all tests</string>
+    <string name="copy_diagnostics">Copy all</string>
+    <string name="share_diagnostics">Share</string>
+    <string name="clear_diagnostics">Clear</string>
 </resources>

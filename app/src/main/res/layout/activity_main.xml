@@ -6,7 +6,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="24dp">
+        android:padding="20dp">
 
         <TextView
             android:layout_width="match_parent"
@@ -15,40 +15,49 @@
             android:textAppearance="@android:style/TextAppearance.Material.Headline" />
 
         <TextView
+            android:id="@+id/run_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingTop="16dp"
-            android:text="@string/runtime_status" />
+            android:paddingTop="8dp"
+            android:text="@string/probe_disclaimer" />
 
         <Button
+            android:id="@+id/run_all"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:enabled="false"
-            android:text="@string/install_runtime" />
+            android:text="@string/run_all" />
 
-        <Button
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:enabled="false"
-            android:text="@string/launch_app" />
+            android:orientation="horizontal">
 
-        <Button
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:enabled="false"
-            android:text="@string/stop_app" />
+            <Button
+                android:id="@+id/copy_diagnostics"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/copy_diagnostics" />
 
-        <Button
-            android:id="@+id/diagnostics_toggle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/show_diagnostics" />
+            <Button
+                android:id="@+id/share_diagnostics"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/share_diagnostics" />
 
-        <TextView
-            android:id="@+id/diagnostics"
+            <Button
+                android:id="@+id/clear_diagnostics"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/clear_diagnostics" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/probe_list"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/diagnostics"
-            android:visibility="gone" />
+            android:orientation="vertical" />
     </LinearLayout>
 </ScrollView>

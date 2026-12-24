@@ -1,10 +1,67 @@
 # Technical investigation
 
-This is a feasibility assessment, not a claim that the proposed combination
-works. No Galaxy S25 or Android 15 device testing has been performed. The
-official Android developer documentation was unavailable from the investigation
-environment; the Android 10 restriction below is corroborated by the upstream
-Termux issue rather than independently confirmed against that page.
+## Evidence status
+
+The Android app now includes the executable probes listed below. Implementing
+a probe does not mean its capability passed. **No Galaxy S25/Android 15 result
+has been supplied or confirmed**, and this document does not claim that any
+mechanism works on that device. Copy/share the installed APK diagnostics to
+record device-specific evidence.
+
+- **Documented/upstream evidence:** Android-target executable restrictions and
+  Termux/PRoot behavior summarized below, with upstream references.
+- **Hypotheses to measure:** the impact of target SDK 35, Samsung SELinux and
+  filesystem mount policies, child tracing, executable mappings and the
+  Android linker on these exact probes.
+- **Implemented:** environment inspection, JNI call, packaged Android PIE,
+  writable-directory execution, executable mappings, child ptrace,
+  freestanding static Linux ELF, glibc dynamic Linux ELF and loader experiments.
+- **Physical validation:** every outcome above, including errno, still requires
+  a developer-run test on the target. No result has been supplied.
+
+The official Android developer documentation was unavailable from the initial
+investigation environment; the Android 10 restriction below is corroborated by
+the upstream Termux issue rather than independently confirmed against that page.
+
+## Implemented diagnostics
+
+Each test has an independent UI control and Run All continues after failures.
+Outputs include identifiers, mechanism, paths, syscall results, errno, captured
+stdout/stderr and child exit/signal/timeout where applicable. Test duration
+and five-second child execution limits are reported. The UI supports copy,
+Android share and clear. Results are ephemeral and export as text.
+
+The environment test reads Android build/API and target SDK, manufacturer/model,
+supported ABIs, kernel release, UID, SELinux context when accessible, app
+directories, selected `/proc/self/status` fields, and most-specific
+`/proc/self/mountinfo` rows for app directories.
+
+JNI is an in-process deterministic native call. APK-executable and writable
+directory probes run a small Android PIE in a forked child. Files/cache/code
+cache copies receive owner rwx permissions before `execve`; there is no attempt
+to move files to alternate executable locations. The exact `chmod(0700)` result
+and errno are recorded before execution. Native calls run in a private
+same-UID Android service process; child execution is additionally isolated and
+bounded. The runner reports `execve`
+errno through a close-on-exec error pipe and drains bounded stdout/stderr
+concurrently, killing/reaping timed-out child process groups.
+
+The memory test separately reports anonymous RX `mmap`, RW-to-RX `mprotect`,
+file-backed RX mapping, and memfd-backed RX mapping, with controlled ARM64 code
+returning 42. No simultaneous writable+executable mapping is requested. The
+ptrace test forks only its own child, performs `PTRACE_TRACEME`, waits for stop,
+reads and modifies ARM64 registers, uses `PTRACE_SYSCALL` to observe `getpid`,
+then resumes/reaps the child with bounded waits. These tests are experiments,
+not isolation.
+
+Linux controls are built in CI from repository-owned source with pinned
+toolchain package versions. The static executable is freestanding ARM64 Linux
+syscall code without Bionic or glibc. The dynamic control is ARM64 glibc and
+requests `/lib/ld-linux-aarch64.so.1`. Checksums are packaged and verified
+before execution. The app separately tries the PT_INTERP path if present and
+an explicit `/system/bin/linker64` experiment. It does not bundle a glibc
+loader, PRoot, QEMU or another ELF loader; those controls report unsupported
+rather than claiming execution.
 
 ## Execution and packaging: blocking decision
 
