@@ -244,26 +244,133 @@ patch -d "$SOURCES/qemu" -p1 --batch \
 )
 
 NATIVE_BINARY="$QEMU_BUILD/qemu-system-aarch64"
-"$TOOLCHAIN/bin/llvm-readelf" -h "$NATIVE_BINARY" | grep -q 'Machine:.*AArch64'
-"$TOOLCHAIN/bin/llvm-readelf" -l "$NATIVE_BINARY" | grep -q '/system/bin/linker64'
-cp "$NATIVE_BINARY" "$OUTPUT_DIR/jniLibs/arm64-v8a/libqemu-system-aarch64.so"
-chmod 0755 "$OUTPUT_DIR/jniLibs/arm64-v8a/libqemu-system-aarch64.so"
-"$TOOLCHAIN/bin/llvm-strip" "$OUTPUT_DIR/jniLibs/arm64-v8a/libqemu-system-aarch64.so"
+run_checked() {
+  local step=$1
+  shift
+  printf 'QEMU-Henge: %s\n' "$step" >&2
+  if "$@"; then
+    return 0
+  else
+    local status=$?
+    printf 'QEMU-Henge: %s failed (exit %d):' "$step" "$status" >&2
+    printf ' %q' "$@" >&2
+    printf '\n' >&2
+    return "$status"
+  fi
+}
+
+validate_elf() {
+  local binary=$1 label=$2
+  local header_report="$WORK/$label-elf-header.txt"
+  local program_report="$WORK/$label-elf-program-headers.txt"
+  local dynamic_report="$WORK/$label-elf-dynamic.txt"
+  local load_segment alignment offset virtual_address offset_value virtual_value
+  local alignment_value load_count=0
+  local -a fields
+
+  run_checked "inspect $label ELF header" \
+    "$TOOLCHAIN/bin/llvm-readelf" -h "$binary" > "$header_report"
+  grep -E '^[[:space:]]*Class:[[:space:]]+ELF64$' "$header_report" >/dev/null || {
+    echo "QEMU-Henge: $label executable is not ELF64." >&2
+    return 1
+  }
+  grep -E '^[[:space:]]*Type:[[:space:]]+DYN' "$header_report" >/dev/null || {
+    echo "QEMU-Henge: $label executable is not position-independent (ET_DYN)." >&2
+    return 1
+  }
+  grep -E '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$header_report" >/dev/null || {
+    echo "QEMU-Henge: $label executable is not Android ARM64/AArch64." >&2
+    return 1
+  }
+
+  run_checked "inspect $label ELF program headers" \
+    "$TOOLCHAIN/bin/llvm-readelf" -lW "$binary" > "$program_report"
+  grep -E 'Requesting program interpreter: /system/bin/linker64' \
+    "$program_report" >/dev/null || {
+    echo "QEMU-Henge: $label ELF interpreter is not Android's /system/bin/linker64." >&2
+    return 1
+  }
+  while IFS= read -r load_segment; do
+    read -r -a fields <<< "$load_segment"
+    offset=${fields[1]}
+    virtual_address=${fields[2]}
+    alignment=${fields[${#fields[@]}-1]}
+    if [[ ! "$offset" =~ ^0x[[:xdigit:]]+$ ||
+      ! "$virtual_address" =~ ^0x[[:xdigit:]]+$ ||
+      ! "$alignment" =~ ^0x[[:xdigit:]]+$ ]]; then
+      echo "QEMU-Henge: unable to parse $label ELF LOAD segment: $load_segment" >&2
+      return 1
+    fi
+    offset_value=$((16#${offset#0x}))
+    virtual_value=$((16#${virtual_address#0x}))
+    alignment_value=$((16#${alignment#0x}))
+    if (( alignment_value < 16384 ||
+      offset_value % 16384 != virtual_value % 16384 )); then
+      echo "QEMU-Henge: $label ELF LOAD segment violates 16-KiB page alignment: $load_segment" >&2
+      return 1
+    fi
+    ((load_count += 1))
+  done < <(awk '$1 == "LOAD" { print }' "$program_report")
+  (( load_count > 0 )) || {
+    echo "QEMU-Henge: $label ELF has no loadable segments." >&2
+    return 1
+  }
+
+  run_checked "inspect $label ELF shared-library dependencies" \
+    "$TOOLCHAIN/bin/llvm-readelf" -dW "$binary" > "$dynamic_report"
+  grep -E 'Shared library: \[' "$dynamic_report" >/dev/null || {
+    echo "QEMU-Henge: $label ELF has no declared Android runtime dependencies." >&2
+    return 1
+  }
+  awk '
+    /Shared library:/ {
+      library = $0
+      sub(/^.*Shared library: \[/, "", library)
+      sub(/\].*$/, "", library)
+      if (library !~ /^(libz|libm|libaaudio|libdl|libc|liblog|libandroid)\.so$/) {
+        print "QEMU-Henge: unexpected non-platform shared dependency: " library > "/dev/stderr"
+        invalid = 1
+      }
+    }
+    END { exit invalid }
+  ' "$dynamic_report" || {
+    echo "QEMU-Henge: $label includes a non-platform shared library instead of static APK-linked dependencies." >&2
+    return 1
+  }
+  grep -E 'Shared library: \[' "$dynamic_report"
+}
+
+validate_elf "$NATIVE_BINARY" native
+
+PACKAGED_BINARY="$OUTPUT_DIR/jniLibs/arm64-v8a/libqemu-system-aarch64.so"
+run_checked "stage QEMU-Henge executable in Android ARM64 jniLibs" \
+  cp "$NATIVE_BINARY" "$PACKAGED_BINARY"
+run_checked "set packaged executable permissions" chmod 0755 "$PACKAGED_BINARY"
+run_checked "strip packaged QEMU-Henge executable" \
+  "$TOOLCHAIN/bin/llvm-strip" "$PACKAGED_BINARY"
+validate_elf "$PACKAGED_BINARY" packaged
 
 SOURCE_ARCHIVE="$OUTPUT_DIR/qemu-henge-corresponding-source.tar.gz"
-rm -rf "$WORK/project-source"
-mkdir -p "$WORK/project-source"
+run_checked "clear corresponding-source staging directory" rm -rf "$WORK/project-source"
+run_checked "create corresponding-source staging directory" \
+  mkdir -p "$WORK/project-source"
+SOURCE_FILE_LIST="$WORK/project-source-files.nul"
+run_checked "list corresponding source files" \
+  git -C "$REPO_ROOT" ls-files --cached --others --exclude-standard -z \
+  > "$SOURCE_FILE_LIST"
 while IFS= read -r -d '' source_file; do
   source_path="$REPO_ROOT/$source_file"
   if [[ -e "$source_path" || -L "$source_path" ]]; then
-    mkdir -p "$WORK/project-source/$(dirname "$source_file")"
-    cp -a "$source_path" "$WORK/project-source/$source_file"
+    run_checked "create source staging path for $source_file" \
+      mkdir -p "$WORK/project-source/$(dirname "$source_file")"
+    run_checked "stage corresponding source file $source_file" \
+      cp -a "$source_path" "$WORK/project-source/$source_file"
   fi
-done < <(git -C "$REPO_ROOT" ls-files --cached --others --exclude-standard -z)
-tar -czf "$SOURCE_ARCHIVE" \
+done < "$SOURCE_FILE_LIST"
+run_checked "create GPL corresponding-source archive" tar -czf "$SOURCE_ARCHIVE" \
   -C "$SOURCES" qemu qemu-henge pcre2 libffi glib gvdb proxy-libintl pixman libslirp dtc keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3 \
   -C "$WORK/project-source" .
-sha256sum "$OUTPUT_DIR/jniLibs/arm64-v8a/libqemu-system-aarch64.so" \
-  "$SOURCE_ARCHIVE" > "$OUTPUT_DIR/SHA256SUMS"
+run_checked "write packaged binary and source archive checksums" \
+  sha256sum "$PACKAGED_BINARY" "$SOURCE_ARCHIVE" > "$OUTPUT_DIR/SHA256SUMS"
 echo "QEMU-Henge ARM64 executable: $OUTPUT_DIR/jniLibs/arm64-v8a/libqemu-system-aarch64.so"
 echo "Corresponding source archive: $SOURCE_ARCHIVE"
