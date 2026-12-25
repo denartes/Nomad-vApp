@@ -10,6 +10,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.widget.Button
@@ -40,6 +42,7 @@ class MainActivity : Activity(), LocalVmListener {
     private var vmService: LocalVmService? = null
     private var vmBound = false
     private var vmFiles: VmProvisioner.RuntimeFiles? = null
+    private var pendingVmStart: VmProvisioner.RuntimeFiles? = null
     private val results = linkedMapOf<String, ProbeResult>()
     private val rowViews = mutableMapOf<String, Pair<Button, TextView>>()
     private var running = false
@@ -161,6 +164,21 @@ class MainActivity : Activity(), LocalVmListener {
     }
 
     private fun startGuest(files: VmProvisioner.RuntimeFiles) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingVmStart = files
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIFICATIONS
+            )
+            return
+        }
+        launchGuest(files)
+    }
+
+    private fun launchGuest(files: VmProvisioner.RuntimeFiles) {
         val service = vmService
         if (!vmBound || service == null) {
             vmStatusView.text = "VM service is not connected yet."
@@ -175,6 +193,23 @@ class MainActivity : Activity(), LocalVmListener {
         } catch (failure: Exception) {
             vmStatusView.text = "VM start failed: ${failure.message ?: failure.javaClass.simpleName}"
         }
+    }
+
+    @Deprecated("Uses the platform permission callback for Android 13 notification access.")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_POST_NOTIFICATIONS) return
+        val files = pendingVmStart ?: return
+        pendingVmStart = null
+        if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+            vmStatusView.text =
+                "Notifications denied; the VM will run without notification updates."
+        }
+        launchGuest(files)
     }
 
     private fun updateVmControls() {
@@ -317,6 +352,7 @@ class MainActivity : Activity(), LocalVmListener {
     }
 
     companion object {
+        private const val REQUEST_POST_NOTIFICATIONS = 8202
         private const val MEBIBYTE = 1024L * 1024
         private const val MAX_TERMINAL_CHARACTERS = 64 * 1024
     }

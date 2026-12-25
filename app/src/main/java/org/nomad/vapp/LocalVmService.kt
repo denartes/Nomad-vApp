@@ -8,6 +8,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.os.Binder
@@ -342,8 +343,13 @@ class LocalVmService : Service() {
 
     private fun updateState(value: String) {
         state = value
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, notification(value))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, notification(value))
+        }
         mainHandler.post { listeners.forEach { it.onVmState(value) } }
     }
 
