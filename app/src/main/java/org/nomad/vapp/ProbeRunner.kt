@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 denartes
+
 package org.nomad.vapp
 
 import android.content.Context
@@ -58,56 +61,7 @@ class ProbeRunner(private val context: Context) {
         "linux-glibc" -> runLinuxElf("linux-glibc-dynamic", "LINUX_GLIBC_DYNAMIC_OK")
         "glibc-linker" -> runGlibcInterpreter()
         "android-linker" -> runAndroidLinkerExperiment()
-        "proot-loader" -> unsupportedLoader("PRoot/PRoot-compatible loader", listOf("proot"))
-        "userspace-loader" -> unsupportedLoader(
-            "userspace ELF loader",
-            listOf("elfloader", "linux-loader")
-        )
-        "qemu-user" -> unsupportedLoader(
-            "QEMU user-mode",
-            listOf("qemu-aarch64", "qemu-aarch64-static")
-        )
-        "qemu-henge" -> inspectQemuHenge()
         else -> ProbeState.NOT_TESTED to "Unknown test identifier: ${spec.id}\n"
-    }
-
-    private fun inspectQemuHenge(): Pair<ProbeState, String> {
-        val nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir)
-        val candidates = listOf(
-            File(nativeLibraryDir, "qemu-system-aarch64"),
-            File(nativeLibraryDir, "libqemu-system-aarch64.so")
-        )
-        val found = candidates.filter(File::isFile)
-        if (found.isEmpty()) {
-            return ProbeState.UNSUPPORTED to
-                "No packaged QEMU system-emulator candidate was found. QEMU-Henge is not " +
-                "integrated; VM boot, guests, disks, communication and acceleration are unavailable.\n" +
-                "Inspected: ${candidates.joinToString { it.absolutePath }}\n"
-        }
-        val executable = found.firstOrNull(File::canExecute)
-            ?: return ProbeState.NOT_TESTED to
-                "Candidate artifact(s) found but none is executable: ${found.joinToString()}\n" +
-                "QEMU-Henge identity, version, acceleration and VM capabilities are unverified.\n"
-        val output = nativeProbe.nativeRun(arrayOf(executable.absolutePath, "--version"), QEMU_TIMEOUT_MS)
-        val succeeded = output.contains("execve-result=0") &&
-            output.contains("exit_status=0")
-        val hengeMarker = qemuHengeVersionMarker(output)
-        val state = when {
-            !succeeded -> ProbeState.FAILED
-            hengeMarker != null -> ProbeState.PASSED
-            else -> ProbeState.NOT_TESTED
-        }
-        return state to buildString {
-            appendLine("Candidate=${executable.absolutePath}")
-            appendLine("Candidate version command completed=${succeeded}")
-            appendLine("QEMU-Henge build marker=${hengeMarker ?: "<not reported>"}")
-            appendLine("Marker is self-reported and does not prove Henge acceleration works.")
-            appendLine("Selected acceleration backend=<not configured>")
-            appendLine("Guest boot, architecture/OS, CPU/memory, disks and guest communication=<not implemented>")
-            appendLine("Version command is bounded to ${QEMU_TIMEOUT_MS}ms; its output does not prove Henge support.")
-            appendLine("System call: child execve(candidate, --version)")
-            append(output)
-        }
     }
 
     private fun inspectEnvironment(): String {
@@ -299,35 +253,6 @@ class ProbeRunner(private val context: Context) {
         )
     }
 
-    private fun unsupportedLoader(
-        name: String,
-        candidateNames: List<String>
-    ): Pair<ProbeState, String> {
-        val inspected = listOf(
-            File(context.filesDir, "bin"),
-            File(context.applicationInfo.nativeLibraryDir)
-        )
-            .map { directory -> directory to directory.listFiles().orEmpty() }
-        val found = inspected.flatMap { (_, files) ->
-            files.filter { file ->
-                candidateNames.any { candidate ->
-                    file.name.equals(candidate, ignoreCase = true) ||
-                        file.name.startsWith("$candidate.", ignoreCase = true)
-                }
-            }
-        }
-        return if (found.isEmpty()) {
-            ProbeState.UNSUPPORTED to
-                "$name is not packaged or installed. No external app or network download was attempted.\n" +
-                "Inspected: ${inspected.joinToString { (directory, files) ->
-                    "${directory.absolutePath} entries=${files.joinToString { it.name }}"
-                }}\n"
-        } else {
-            ProbeState.NOT_TESTED to
-                "Candidate found but automated invocation is not configured: ${found.joinToString()}\n"
-        }
-    }
-
     private fun copyAsset(name: String): File {
         val directory = File(context.filesDir, "probe-binaries")
         check(directory.exists() || directory.mkdirs()) { "Unable to create ${directory.absolutePath}" }
@@ -365,11 +290,7 @@ class ProbeRunner(private val context: Context) {
         private const val JNI_EXPECTED = 0x4e4f4d41
         private const val APK_EXECUTABLE = "libnomad_apk_exec.so"
         private const val EXEC_TIMEOUT_MS = 5_000
-        private const val QEMU_TIMEOUT_MS = 3_000
         private const val ELF_MACHINE_AARCH64 = 183
         private const val OWNER_RWX = 0x1c0
     }
 }
-
-internal fun qemuHengeVersionMarker(output: String): String? =
-    Regex("""\bhenge-[A-Za-z0-9][A-Za-z0-9._-]*""").find(output)?.value

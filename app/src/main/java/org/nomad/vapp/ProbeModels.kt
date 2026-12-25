@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 denartes
+
 package org.nomad.vapp
 
 enum class ProbeState(val label: String) {
@@ -86,13 +89,5 @@ object ProbeCatalog {
         ProbeSpec("linux-glibc", "Dynamic glibc Linux ELF", "execve a dynamically linked glibc ARM64 Linux ELF"),
         ProbeSpec("glibc-linker", "Explicit glibc interpreter", "invoke ELF PT_INTERP directly when present"),
         ProbeSpec("android-linker", "Explicit linker experiment", "invoke Android linker64 with the glibc ELF"),
-        ProbeSpec("proot-loader", "PRoot-compatible loader", "loader availability inspection; no PRoot binary bundled"),
-        ProbeSpec("userspace-loader", "Userspace ELF loader", "loader availability inspection; no ELF loader bundled"),
-        ProbeSpec("qemu-user", "QEMU user-mode", "loader availability inspection; no QEMU binary bundled"),
-        ProbeSpec(
-            "qemu-henge",
-            "QEMU-Henge runtime inspection",
-            "inspect packaged ARM64 system-emulator candidates and bounded version output"
-        )
     )
 }

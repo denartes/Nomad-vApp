@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +31,15 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.3.13750724 cmake;3.22.1'
+
+      - name: Install QEMU-Henge native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes autoconf automake libtool python3-venv ninja-build pkg-config
+          python3 -m venv "$RUNNER_TEMP/meson-venv"
+          "$RUNNER_TEMP/meson-venv/bin/pip" install 'meson==1.5.2'
+          echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
 
       - name: Install pinned ARM64 Linux cross-compiler
         run: |
@@ -64,6 +73,14 @@ jobs:
         with:
           name: nomad-vapp-debug
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload QEMU-Henge corresponding source
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-henge-corresponding-source
+          path: app/build/generated/qemuHenge/qemu-henge-corresponding-source.tar.gz
           if-no-files-found: error
 
       - name: Upload build diagnostics

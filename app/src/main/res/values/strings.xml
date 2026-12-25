@@ -1,6 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- Copyright (C) 2026 denartes -->
 <resources>
     <string name="app_name">Nomad vApp</string>
-    <string name="probe_disclaimer">Feasibility probes only. Results are device-specific; no mechanism is presumed to work. Native experiments are bounded and run off the UI thread.</string>
+    <string name="probe_disclaimer">Native feasibility probes. A running Linux guest uses the packaged QEMU-Henge system emulator locally.</string>
+    <string name="vm_status">Provision the Alpine ARM64 guest runtime before first start.</string>
+    <string name="vm_provision">Provision Linux guest</string>
+    <string name="vm_start">Start Linux VM</string>
+    <string name="vm_stop">Shut down VM</string>
+    <string name="vm_send">Send to guest</string>
+    <string name="vm_input_hint">Guest console input</string>
+    <string name="vm_terminal">Linux VM console output appears here.</string>
     <string name="run_all">Run all tests</string>
     <string name="copy_diagnostics">Copy all</string>
     <string name="share_diagnostics">Share</string>
