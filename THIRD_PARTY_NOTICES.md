@@ -20,3 +20,9 @@ No PRoot, Termux, Debian, X11, GTK or Mousepad code or assets are included.
 Before distributing any of them, audit their exact versions and dependencies,
 preserve notices, and satisfy the relevant source-distribution obligations; see
 the [licensing investigation](docs/TECHNICAL-INVESTIGATION.md#licensing).
+
+QEMU-Henge is under evaluation only and is not included in the source tree or
+APK. Its upstream GPL-2.0 terms and the exact terms of QEMU, patches,
+dependencies and any distributed binary must be reviewed before integration.
+Process separation alone is not treated as establishing license
+compatibility.

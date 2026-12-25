@@ -26,11 +26,14 @@ the workflow APK and use its controls directly (no ADB or terminal is needed):
 3. Inspect each test's state, errno, stdout/stderr, exit status and duration.
    Distinguish `execve` denial from missing interpreter, linker error, missing
    library, and a process that ran but returned nonzero. A pass for the Android
-   ELF does not prove Linux ELF execution works.
+   ELF does not prove Linux ELF execution works. Run the QEMU-Henge diagnostic:
+   no packaged candidate is unsupported; a candidate's version output does not
+   prove Henge support or VM execution.
 4. Share the results with the maintainer. No device-specific restriction or
-   working mechanism is confirmed by repository code or CI. Runtime commands,
-   rootfs persistence, GUI, input, stop/relaunch and target acceptance remain
-   future work.
+   working mechanism is confirmed by repository code or CI. VM boot, guest
+   commands, persistent disks, layering, guest communication, GUI, input,
+   shutdown/restart and target acceptance remain unimplemented and require
+   separate validation.
 
 Execution feasibility gates and failure evidence are described in the
 [investigation](TECHNICAL-INVESTIGATION.md). Probe results are device evidence,

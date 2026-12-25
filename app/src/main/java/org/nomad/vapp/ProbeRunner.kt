@@ -67,7 +67,47 @@ class ProbeRunner(private val context: Context) {
             "QEMU user-mode",
             listOf("qemu-aarch64", "qemu-aarch64-static")
         )
+        "qemu-henge" -> inspectQemuHenge()
         else -> ProbeState.NOT_TESTED to "Unknown test identifier: ${spec.id}\n"
+    }
+
+    private fun inspectQemuHenge(): Pair<ProbeState, String> {
+        val nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir)
+        val candidates = listOf(
+            File(nativeLibraryDir, "qemu-system-aarch64"),
+            File(nativeLibraryDir, "libqemu-system-aarch64.so")
+        )
+        val found = candidates.filter(File::isFile)
+        if (found.isEmpty()) {
+            return ProbeState.UNSUPPORTED to
+                "No packaged QEMU system-emulator candidate was found. QEMU-Henge is not " +
+                "integrated; VM boot, guests, disks, communication and acceleration are unavailable.\n" +
+                "Inspected: ${candidates.joinToString { it.absolutePath }}\n"
+        }
+        val executable = found.firstOrNull(File::canExecute)
+            ?: return ProbeState.NOT_TESTED to
+                "Candidate artifact(s) found but none is executable: ${found.joinToString()}\n" +
+                "QEMU-Henge identity, version, acceleration and VM capabilities are unverified.\n"
+        val output = nativeProbe.nativeRun(arrayOf(executable.absolutePath, "--version"), QEMU_TIMEOUT_MS)
+        val succeeded = output.contains("execve-result=0") &&
+            output.contains("exit_status=0")
+        val hengeMarker = qemuHengeVersionMarker(output)
+        val state = when {
+            !succeeded -> ProbeState.FAILED
+            hengeMarker != null -> ProbeState.PASSED
+            else -> ProbeState.NOT_TESTED
+        }
+        return state to buildString {
+            appendLine("Candidate=${executable.absolutePath}")
+            appendLine("Candidate version command completed=${succeeded}")
+            appendLine("QEMU-Henge build marker=${hengeMarker ?: "<not reported>"}")
+            appendLine("Marker is self-reported and does not prove Henge acceleration works.")
+            appendLine("Selected acceleration backend=<not configured>")
+            appendLine("Guest boot, architecture/OS, CPU/memory, disks and guest communication=<not implemented>")
+            appendLine("Version command is bounded to ${QEMU_TIMEOUT_MS}ms; its output does not prove Henge support.")
+            appendLine("System call: child execve(candidate, --version)")
+            append(output)
+        }
     }
 
     private fun inspectEnvironment(): String {
@@ -325,7 +365,11 @@ class ProbeRunner(private val context: Context) {
         private const val JNI_EXPECTED = 0x4e4f4d41
         private const val APK_EXECUTABLE = "libnomad_apk_exec.so"
         private const val EXEC_TIMEOUT_MS = 5_000
+        private const val QEMU_TIMEOUT_MS = 3_000
         private const val ELF_MACHINE_AARCH64 = 183
         private const val OWNER_RWX = 0x1c0
     }
 }
+
+internal fun qemuHengeVersionMarker(output: String): String? =
+    Regex("""\bhenge-[A-Za-z0-9][A-Za-z0-9._-]*""").find(output)?.value

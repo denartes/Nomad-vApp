@@ -1,5 +1,7 @@
 package org.nomad.vapp
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,5 +39,22 @@ class ProbeModelsTest {
         assertTrue(diagnostics.contains("Standard output: <not applicable; no child process>"))
         assertTrue(diagnostics.contains("Standard error: <not applicable; no child process>"))
         assertTrue(diagnostics.contains("Exit status: <not applicable; no child process>"))
+    }
+
+    @Test
+    fun catalogIncludesQemuHengeRuntimeInspectionWithoutClaimingExecution() {
+        val probe = ProbeCatalog.all.single { it.id == "qemu-henge" }
+
+        assertTrue(probe.title.contains("QEMU-Henge"))
+        assertTrue(probe.mechanism.contains("bounded version output"))
+    }
+
+    @Test
+    fun qemuHengeVersionMarkerRecognizesPinnedBuildVersion() {
+        assertEquals(
+            "henge-11.1.3-deadbeef42",
+            qemuHengeVersionMarker("QEMU emulator version 11.1.3 (henge-11.1.3-deadbeef42)")
+        )
+        assertNull(qemuHengeVersionMarker("QEMU emulator version 11.1.3"))
     }
 }

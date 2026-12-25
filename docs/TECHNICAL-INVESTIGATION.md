@@ -16,12 +16,100 @@ record device-specific evidence.
 - **Implemented:** environment inspection, JNI call, packaged Android PIE,
   writable-directory execution, executable mappings, child ptrace,
   freestanding static Linux ELF, glibc dynamic Linux ELF and loader experiments.
+  A QEMU-Henge diagnostic checks packaged system-emulator candidates and a
+  bounded version command; it does not establish backend support.
 - **Physical validation:** every outcome above, including errno, still requires
   a developer-run test on the target. No result has been supplied.
 
 The official Android developer documentation was unavailable from the initial
 investigation environment; the Android 10 restriction below is corroborated by
 the upstream Termux issue rather than independently confirmed against that page.
+
+## QEMU-Henge execution architecture
+
+The primary direction is a common ARM64 VM backend for Linux and Windows, not
+native Linux userspace execution. The current APK does not contain QEMU-Henge,
+provision guests, create virtual disks, or implement guest communication. Its
+QEMU-Henge diagnostic inspects only packaged candidate paths and may run a
+candidate's `--version` command with a timeout. A successful version command
+may report the build marker used by upstream, but that self-reported marker
+does not prove Henge acceleration works, identify a selected backend, or
+demonstrate guest execution.
+
+### Upstream source and reproducibility
+
+- The Qodroid source tree at
+  [revision `4418b631946ebb11e3e6df3f8fb8f025d6abbee1`](https://github.com/mf9593/Qodroid/tree/4418b631946ebb11e3e6df3f8fb8f025d6abbee1)
+  records the QEMU-Henge gitlink
+  [`28d4e2906703e241d50eb184437dcea0d062da09`](https://github.com/mf9593/qemu-henge/tree/28d4e2906703e241d50eb184437dcea0d062da09)
+  in [`.gitmodules`](https://github.com/mf9593/Qodroid/blob/4418b631946ebb11e3e6df3f8fb8f025d6abbee1/.gitmodules).
+- The Henge build recipe pins QEMU
+  [`005c61c0ef6f6ae615283440b4bb7be51b2c6ddd`](https://github.com/mf9593/qemu-henge/blob/28d4e2906703e241d50eb184437dcea0d062da09/apply.sh#L10-L24)
+  (identified by that recipe as v11.1.3) and configures ARM64 softmmu, Henge,
+  SLIRP, VNC and virtfs in
+  [`build.sh`](https://github.com/mf9593/qemu-henge/blob/28d4e2906703e241d50eb184437dcea0d062da09/build.sh#L116-L144).
+  The repository has patches, but the scripts assume an external QEMU checkout
+  and machine-specific NDK, wrapper and dependency paths; this is not a
+  reproducible Android build environment.
+- Qodroid's Docker build configures a TCG QEMU build without applying the
+  Henge patches or enabling Henge
+  ([Dockerfile](https://github.com/mf9593/Qodroid/blob/4418b631946ebb11e3e6df3f8fb8f025d6abbee1/Dockerfile#L275-L317),
+  [build-all.sh](https://github.com/mf9593/Qodroid/blob/4418b631946ebb11e3e6df3f8fb8f025d6abbee1/build-all.sh#L134-L150)).
+  The gitlink therefore does not establish that the resulting/released binary
+  is Henge-enabled. Its build artifact provenance must be reconciled with the
+  Henge-specific source before adopting that binary or treating it as a
+  reference build.
+- Qodroid's Android engine packages and starts `libqemu-system-aarch64.so`
+  ([`QemuEngine.kt`](https://github.com/mf9593/Qodroid/blob/4418b631946ebb11e3e6df3f8fb8f025d6abbee1/app/src/main/java/com/pxkf/qodroid/engine/QemuEngine.kt#L2239-L2257))
+  and communicates through QMP. That is useful technical reference material,
+  not proof of Nomad compatibility, Henge provenance, Galaxy S25 execution or
+  a compliant distribution.
+
+### Linux VM proof of concept and disks
+
+The first runtime target should be a minimal ARM64 Linux guest. Still
+unimplemented and unverified are kernel/userspace boot, host-to-guest command
+execution, controlled shutdown/restart, persistent virtual disks, guest
+application installation, and guest CPU/memory reporting. Physical testing
+must use the stock Android 15 device with target SDK 35 and no root, ADB,
+bootloader changes, companion applications, KVM assumption or cloud execution.
+The existing native ELF and ptrace probes do not establish VM feasibility.
+
+QCOW2 backing files and writable overlays can represent a base image with
+derived writable data, but backing chains alone do not implement arbitrary
+composable OS/platform/application layers. A future demonstration must create
+an immutable OS base, derived platform and application images, and separate
+persistent writable overlays; reuse shared backing images; create independent
+instances; and roll back without mutating the base. It must evaluate
+dependency conflicts, consistency, concurrent access, disk growth, update and
+rollback behavior.
+
+### Windows and individual application windows
+
+Windows 11 ARM64 remains a feasibility task. It requires testing the same
+backend with UEFI firmware, guest virtual hardware/drivers, installation and
+provisioning, persistent disks, guest communication and individual application
+launch. Users must obtain legitimate Windows installation media. Nomad must
+not redistribute Microsoft media or bypass activation. Upstream claims or
+Qodroid configuration are not device test results.
+
+The proposed presentation boundary is one Android activity/surface per guest
+application window, rather than exposing a full guest desktop. Before
+implementation, determine how to discover windows and track their lifecycle,
+map display surfaces, forward keyboard/mouse/touch events, integrate
+clipboard, provide Android launcher shortcuts and support Samsung DeX. This is
+not part of the initial headless Linux VM proof of concept.
+
+### Licensing gate
+
+QEMU-Henge's
+[upstream notices](https://github.com/mf9593/qemu-henge/blob/28d4e2906703e241d50eb184437dcea0d062da09/THIRD_PARTY_NOTICES.md)
+identify GPL-2.0 licensing, while Nomad vApp is Apache-2.0. The exact QEMU
+revision, Henge patches, libraries, generated or distributed binary,
+corresponding source and build/install information need a distribution-level
+review before incorporation. Do not assume process separation by itself
+resolves compatibility. No QEMU-Henge source or binary is currently included,
+and the existing Apache-2.0 code remains separate.
 
 ## Implemented diagnostics
 
@@ -61,7 +149,9 @@ requests `/lib/ld-linux-aarch64.so.1`. Checksums are packaged and verified
 before execution. The app separately tries the PT_INTERP path if present and
 an explicit `/system/bin/linker64` experiment. It does not bundle a glibc
 loader, PRoot, QEMU or another ELF loader; those controls report unsupported
-rather than claiming execution.
+rather than claiming execution. The QEMU-Henge diagnostic reports missing
+runtime artifacts as unsupported, reports a self-reported Henge build marker
+when present, and does not report guest or acceleration success.
 
 ## Execution and packaging: blocking decision
 

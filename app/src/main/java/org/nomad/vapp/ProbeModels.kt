@@ -88,6 +88,11 @@ object ProbeCatalog {
         ProbeSpec("android-linker", "Explicit linker experiment", "invoke Android linker64 with the glibc ELF"),
         ProbeSpec("proot-loader", "PRoot-compatible loader", "loader availability inspection; no PRoot binary bundled"),
         ProbeSpec("userspace-loader", "Userspace ELF loader", "loader availability inspection; no ELF loader bundled"),
-        ProbeSpec("qemu-user", "QEMU user-mode", "loader availability inspection; no QEMU binary bundled")
+        ProbeSpec("qemu-user", "QEMU user-mode", "loader availability inspection; no QEMU binary bundled"),
+        ProbeSpec(
+            "qemu-henge",
+            "QEMU-Henge runtime inspection",
+            "inspect packaged ARM64 system-emulator candidates and bounded version output"
+        )
     )
 }

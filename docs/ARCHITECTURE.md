@@ -20,33 +20,46 @@ compatibility. Results require running the APK on the target. Child execution
 is bounded and its stdout, stderr and exit status are captured. The ptrace
 probe uses a forked child and bounded waits. Native calls run in a private
 same-UID Android service process, so a native probe crash does not take down
-the diagnostic activity. There is no downloaded runtime,
-display server, application manager or layer implementation. No network,
-storage or root permissions were added. RWX mappings are not requested.
-Disabling backup avoids inadvertently backing up future private runtime data.
+the diagnostic activity. The QEMU-Henge diagnostic checks for packaged
+system-emulator candidates and, if executable, runs a bounded version command;
+a self-reported build marker does not establish that the Henge accelerator is
+usable or boot a guest. There is no VM
+runtime, guest image, display server, application manager or layer
+implementation. No network, storage or root permissions were added. RWX
+mappings are not requested. Disabling backup avoids inadvertently backing up
+future private runtime data.
 
 ## Intended boundaries
 
 These are responsibilities, not implemented interfaces:
 
-1. **Presentation:** an Android activity hosts application pixels and forwards
-   input; diagnostic UI stays separate from the eventual user experience.
-2. **Application management:** metadata, configuration, install/remove and
-   lifecycle; it calls a runtime contract rather than a concrete backend.
-3. **Runtime:** provision, execute, observe and stop processes. A native ARM64
-   Linux backend is the first candidate; Windows and CPU translation are out of
-   scope. A contract should be introduced when a real backend proves its needs.
-4. **OS layer:** a reusable ARM64 Linux root filesystem. Debian is a candidate,
-   not an adopted distribution.
-5. **Platform layer:** shared display, input and application libraries, with
-   future audio, networking and filesystem integration.
-6. **Application layer:** app binaries and metadata, with independent persistent
-   data. A real layer engine and launcher integration are future work.
+These are the intended boundaries for evaluating a common QEMU-Henge VM
+backend; none is implemented:
 
-The intended backend runs in the Android application sandbox and uses the host
-kernel; PRoot is not a VM or an isolation boundary. Probe output is evidence for
-whether specific mechanisms work on the tested device only. It does not prove
-PRoot compatibility, arbitrary Linux compatibility, a secure sandbox or
-production viability. See the [investigation](TECHNICAL-INVESTIGATION.md) and
-its explicit distinction between documented restrictions, hypotheses and
-physical-device results.
+1. **Execution:** provision, configure, observe and stop ARM64 guests through a
+   shared QEMU-Henge backend. It must support persistent virtual disks, guest
+   communication, and display/input integration without requiring KVM.
+2. **OS images:** independently versioned, shared Linux ARM64 and Windows 11
+   ARM64 base images with separate lifecycle and update/rollback policies.
+3. **Platform images:** reusable guest agents, runtime libraries/frameworks,
+   graphics/input integration and OS-specific configuration.
+4. **Application images:** independently installable application metadata,
+   dependencies, installation changes and launch configuration.
+5. **Writable data:** persistent user files, application preferences and state
+   kept separate from immutable base images.
+6. **Presentation:** Android activities present individual guest application
+   windows and forward input; window discovery/lifecycle, clipboard, launcher
+   shortcuts and DeX compatibility require a separate design.
+
+QCOW2 backing files and writable overlays are candidates, not a composable
+layer engine. Dependency conflicts, image consistency, shared-backing
+concurrency, disk growth, rollback, and independent application instances
+require implementation and validation. Windows installation media must be
+obtained by the user from legitimate sources; Nomad must not redistribute
+Microsoft media or bypass activation.
+
+QEMU-Henge source revision, build reproducibility, Android executable
+compatibility and distribution licensing are gates to implementation, not
+proven capabilities. See the [investigation](TECHNICAL-INVESTIGATION.md) for
+the pinned upstream references, build gap and unresolved GPL-2.0 versus
+Apache-2.0 distribution question. No Galaxy S25 execution claim is made.
