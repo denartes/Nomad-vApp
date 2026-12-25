@@ -216,6 +216,8 @@ for patch_file in 0001-henge-engine.patch 0002-henge-accel.patch \
 done
 patch -d "$SOURCES/qemu" -p1 --batch \
   < "$REPO_ROOT/native/patches/0001-qemu-bionic-no-rt.patch"
+patch -d "$SOURCES/qemu" -p1 --batch \
+  < "$REPO_ROOT/native/patches/0002-henge-icc-trace.patch"
 
 (
   rm -rf "$QEMU_BUILD"

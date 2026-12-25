@@ -21,32 +21,45 @@
   checks exact byte counts and SHA-256, and creates an app-private persistent
   raw disk.
 - `LocalVmService` starts a foreground QEMU-Henge process with `-accel henge`,
-  2 vCPUs, 1 GiB RAM, virtio storage/network, a serial console, and a QMP
+  1 vCPU, 1 GiB RAM, virtio storage/network, a serial console, and a QMP
   shutdown socket. The UI exposes provisioning status, console output/input,
   start, and controlled shutdown. If the guest does not shut down, QEMU is
   terminated and then forcibly reaped.
 
-These are implementation claims from source, not claims of successful
-compilation or operation. The mandatory local build and physical device tests
-below remain unverified until their results are recorded.
+The user reports that the previous APK launched QEMU-Henge and exited with
+code 0 on a stock Galaxy S25 running Android 15. Guest readiness, interactive
+commands and restart with the changes described here are not yet verified.
 
 ## Linux guest and storage
 
-Alpine netboot assets are currently the first Linux guest target. The VM asks
-the Alpine initramfs to enter `single` mode on `ttyAMA0`; this provides an
-interactive initramfs serial shell if the kernel image is accepted by QEMU.
+Alpine netboot assets are currently the first Linux guest target. The VM boots
+the normal Alpine netboot initramfs on `ttyAMA0`. At a login prompt the user
+can enter credentials through the serial console. A random shell-response
+challenge, not a login banner or running process, is required for ready status.
 QEMU is configured with user-mode SLIRP networking and a writable virtio raw
-disk. Neither kernel boot nor Alpine userspace startup has yet been confirmed.
+disk. Guest readiness and command execution have not yet been confirmed.
 The blank disk is persistent storage, but the implementation does not yet
 format it, install a persistent root filesystem, or demonstrate application
 installation/state surviving a restart.
 
-The guest kernel is an Alpine AArch64 EFI application. Whether QEMU's direct
-`-kernel` loader accepts this image without UEFI firmware is unresolved. If it
-does not, replace it with a validated Linux `Image` or configure ARM UEFI and
-document its exact licensed firmware source. Confirm that the initramfs can
-load modules from the attached `modloop-virt` device. Do not report guest boot
-until console output proves it.
+The guest kernel is an Alpine AArch64 EFI zboot image. The pinned QEMU ARM64
+direct loader contains zboot decompression support, but actual guest boot and
+modloop discovery still require device verification.
+
+Qodroid revision `4418b631946ebb11e3e6df3f8fb8f025d6abbee1` uses the
+same Henge revision with `virt,gic-version=3,its=off,virtualization=off` and
+defaults to `cortex-a53`. Nomad uses those settings and temporarily uses one
+vCPU to isolate SMP; Qodroid's kernel, initrd and root filesystem are different.
+Qodroid passes an explicit UTC RTC with a configurable host/VM clock; Nomad
+currently uses QEMU's RTC and ARM timer defaults. Qodroid's own Alpine
+command line includes Podroid-specific settings and disables mitigations;
+Nomad uses the stock netboot DHCP and virtio-module parameters instead and
+does not disable those mitigations. The effect of these differences on this
+guest has not been tested. This alignment does not establish that Alpine boots.
+The upstream ICC histogram
+in `accel/henge/henge-cpu.c` printed continuously without a trace guard. The
+local patch gates only that histogram on Henge's `sysreg` trace category,
+leaving errors and other diagnostics intact.
 
 QCOW2 backing chains and writable overlays have not been demonstrated. They
 can provide copy-on-write images, but do not by themselves implement arbitrary
@@ -78,8 +91,8 @@ The project targets Android API 35 and packages the executable as an ARM64
 native library. The execution service requires `-accel henge`; it deliberately
 does not fall back to TCG, Cortex, PRoot, or QEMU user-mode. If Henge cannot
 initialize on a device without KVM, startup should fail visibly rather than
-claiming a running VM. The Galaxy S25, Android 15, and no-privilege constraints
-have not been physically validated.
+claiming a running VM. The reported device launch did not establish guest
+readiness or validate the current changes.
 
 Still required before claiming the Linux VM proof of concept:
 

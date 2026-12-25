@@ -1,0 +1,7 @@
+--- a/accel/henge/henge-cpu.c
++++ b/accel/henge/henge-cpu.c
+@@ -1,3 +1,3 @@
+     /* ICC op 直方图：SGI1R 到底在不在、什么编码，用计数说话。 */
+-    {
++    if (henge_tracing(HENGE_TRACE_SYSREG)) {
+         static uint64_t icc_ops[8];

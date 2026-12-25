@@ -89,6 +89,12 @@
             android:layout_height="wrap_content"
             android:text="@string/vm_send" />
 
+        <Button
+            android:id="@+id/vm_export_logs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/vm_export_logs" />
+
         <TextView
             android:id="@+id/run_status"
             android:layout_width="match_parent"

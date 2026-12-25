@@ -22,8 +22,11 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.text.method.ScrollingMovementMethod
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class MainActivity : Activity(), LocalVmListener {
     private lateinit var runner: ProbeRunner
@@ -110,6 +113,14 @@ class MainActivity : Activity(), LocalVmListener {
             val input = vmInputView.text?.toString().orEmpty()
             vmService?.sendConsoleInput("$input\n")
             vmInputView.text?.clear()
+        }
+        findViewById<Button>(R.id.vm_export_logs).setOnClickListener {
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/zip"
+                putExtra(Intent.EXTRA_TITLE, "nomad-vm-logs.zip")
+            }
+            startActivityForResult(intent, REQUEST_VM_LOGS)
         }
         bindService(
             Intent(this, LocalVmService::class.java),
@@ -222,9 +233,51 @@ class MainActivity : Activity(), LocalVmListener {
 
     override fun onVmState(state: String) {
         vmStatusView.text = state
-        vmInputView.isEnabled = state.contains("running", ignoreCase = true) ||
-            state.contains("waiting for guest")
+        vmInputView.isEnabled = vmService?.isConsoleAvailable() == true
         updateVmControls()
+    }
+
+    @Deprecated("Uses the platform document picker callback.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_VM_LOGS || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        val status = "${vmStatusView.text}\nQMP: ${vmService?.qmpStatus() ?: "unknown"}\n" +
+            "${vmService?.logStatus() ?: "Log capture status unavailable."}\n"
+        val directory = File(filesDir, "vm/logs")
+        vmExecutor.execute {
+            try {
+                val destination = checkNotNull(contentResolver.openOutputStream(uri, "wt")) {
+                    "Unable to open selected document."
+                }
+                ZipOutputStream(destination).use { zip ->
+                    zip.putNextEntry(ZipEntry("status.txt"))
+                    zip.write(status.toByteArray(Charsets.UTF_8))
+                    zip.closeEntry()
+                    for (name in listOf("guest-serial.log", "emulator.log")) {
+                        val file = File(directory, name)
+                        if (!file.isFile) continue
+                        zip.putNextEntry(ZipEntry(name))
+                        file.inputStream().use { input ->
+                            var remaining = file.length()
+                            val buffer = ByteArray(16 * 1024)
+                            while (remaining > 0) {
+                                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                                if (count < 0) break
+                                zip.write(buffer, 0, count)
+                                remaining -= count
+                            }
+                        }
+                        zip.closeEntry()
+                    }
+                }
+                runOnUiThread { Toast.makeText(this, "VM logs exported", Toast.LENGTH_SHORT).show() }
+            } catch (failure: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "VM log export failed: ${failure.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     override fun onVmOutput(text: String) {
@@ -319,7 +372,7 @@ class MainActivity : Activity(), LocalVmListener {
         appendLine("VM execution status: ${vmStatusView.text}")
         appendLine(
             "VM configuration: QEMU-Henge system emulation; Henge acceleration required; " +
-                "ARM64 Alpine guest; 2 vCPUs; 1024 MiB RAM; serial console"
+                "ARM64 Alpine guest; 1 vCPU; 1024 MiB RAM; serial console"
         )
         appendLine("Provisioned guest disk: ${vmFiles?.disk?.absolutePath ?: "<not provisioned>"}")
         appendLine("VM execution log:")
@@ -353,6 +406,7 @@ class MainActivity : Activity(), LocalVmListener {
 
     companion object {
         private const val REQUEST_POST_NOTIFICATIONS = 8202
+        private const val REQUEST_VM_LOGS = 8203
         private const val MEBIBYTE = 1024L * 1024
         private const val MAX_TERMINAL_CHARACTERS = 64 * 1024
     }

@@ -24,8 +24,10 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.net.Inet4Address
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 
@@ -43,14 +45,25 @@ class LocalVmService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<LocalVmListener>()
     private val lock = Any()
+    private val consoleLock = Any()
+    private val pendingConsole = StringBuilder()
+    private var consoleUpdateScheduled = false
     private var process: java.lang.Process? = null
     private var consoleInput: OutputStream? = null
     private var qmpSocket: LocalSocket? = null
     private var qmpPath: File? = null
-    private var qmpConnected = false
+    @Volatile private var qmpConnected = false
     private var starting = false
     @Volatile private var stopping = false
     @Volatile private var state = "Stopped"
+    @Volatile private var logWarning: String? = null
+    @Volatile private var bootTracker: VmBootTracker? = null
+    private val logDirectory get() = File(filesDir, "vm/logs")
+
+    fun serialLog(): File = File(logDirectory, "guest-serial.log")
+    fun emulatorLog(): File = File(logDirectory, "emulator.log")
+    fun logStatus(): String = logWarning ?: "VM log capture active or complete."
+    fun qmpStatus(): String = if (qmpConnected) "connected" else "not connected"
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -76,6 +89,8 @@ class LocalVmService : Service() {
             startForeground(NOTIFICATION_ID, notification("Starting Linux VM"))
             stopping = false
             starting = true
+            logWarning = null
+            bootTracker = VmBootTracker(UUID.randomUUID().toString().replace("-", ""))
             updateState("Starting QEMU-Henge Linux VM…")
             try {
                 Thread({ runVm(emulator, files) }, "nomad-qemu-vm").start()
@@ -88,6 +103,7 @@ class LocalVmService : Service() {
     }
 
     fun isVmActive(): Boolean = synchronized(lock) { starting || process != null }
+    fun isConsoleAvailable(): Boolean = synchronized(lock) { consoleInput != null && !stopping }
 
     fun sendConsoleInput(text: String) {
         synchronized(lock) {
@@ -103,6 +119,7 @@ class LocalVmService : Service() {
 
     fun stopVm() {
         val active = synchronized(lock) {
+            bootTracker?.stop()
             if (process == null) {
                 if (starting) {
                     stopping = true
@@ -135,14 +152,15 @@ class LocalVmService : Service() {
 
     private fun runVm(emulator: File, files: VmProvisioner.RuntimeFiles) {
         val socketFile = File(cacheDir, "qmp-${AndroidProcess.myPid()}.sock")
+        var finalState: String? = null
         socketFile.delete()
         qmpPath = socketFile
         val command = listOf(
             emulator.absolutePath,
-            "-machine", "virt,gic-version=3,acpi=on",
-            "-cpu", "cortex-a72",
+            "-machine", "virt,gic-version=3,its=off,virtualization=off",
+            "-cpu", "cortex-a53",
             "-accel", "henge",
-            "-smp", "2",
+            "-smp", "1",
             "-m", "1024",
             "-kernel", files.kernel.absolutePath,
             "-initrd", files.initramfs.absolutePath,
@@ -165,15 +183,19 @@ class LocalVmService : Service() {
         try {
             val version = readEmulatorVersion(emulator)
             if (stopping) {
-                updateState("VM startup cancelled before QEMU launch.")
+                finalState = "VM startup cancelled before QEMU launch."
                 return
             }
             updateState(
                 "$version; Henge acceleration required; ARM64 Alpine guest, " +
-                    "2 vCPUs, 1024 MiB RAM; raw disk=${files.disk.absolutePath}"
+                    "1 vCPU, 1024 MiB RAM; raw disk=${files.disk.absolutePath}"
             )
+            check(logDirectory.isDirectory || logDirectory.mkdirs()) {
+                "Unable to create VM log directory."
+            }
+            serialLog().writeText("")
+            emulatorLog().writeText("")
             val builder = ProcessBuilder(command)
-                .redirectErrorStream(true)
             builder.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
             builder.environment()["QEMU_AUDIO_DRV"] = "aaudio"
             guestDnsServer()?.let { builder.environment()["SLIRP_DNS_SERVER"] = it }
@@ -188,26 +210,41 @@ class LocalVmService : Service() {
                 }
             }
             if (child == null) {
-                updateState("VM startup cancelled before QEMU launch.")
+                finalState = "VM startup cancelled before QEMU launch."
                 return
             }
-            updateState("QEMU-Henge child process started; waiting for guest console.")
-            Thread({ pumpOutput(child) }, "nomad-vm-console").start()
+            updateState("Emulator started; waiting for guest kernel output.")
+            val serialThread = Thread({ pumpOutput(child) }, "nomad-vm-console")
+            val errorThread = Thread({ pumpErrors(child) }, "nomad-vm-diagnostics")
+            serialThread.start()
+            errorThread.start()
+            val tracker = bootTracker
+            Thread({
+                Thread.sleep(BOOT_TIMEOUT_MS)
+                synchronized(lock) {
+                    if (process === child && !stopping && tracker === bootTracker &&
+                        tracker?.phase != VmBootTracker.Phase.READY &&
+                        tracker?.phase != VmBootTracker.Phase.FAILED
+                    ) {
+                        updateState(
+                            "Guest boot timed out at ${tracker?.phase}; QEMU is still running. " +
+                                "Export VM logs for details."
+                        )
+                    }
+                }
+            }, "nomad-vm-boot-timeout").apply { isDaemon = true }.start()
             qmpConnected = connectQmp(child, socketFile)
-            if (!stopping) {
-                updateState(
-                    "VM running; serial console connected; QMP " +
-                        if (qmpConnected) "connected." else "unavailable."
-                )
-            }
             val exitCode = child.waitFor()
-            updateState(
-                if (stopping) "VM stopped (QEMU exit $exitCode)."
-                else "VM exited unexpectedly (QEMU exit $exitCode)."
-            )
+            serialThread.join()
+            errorThread.join()
+            val guestReady = bootTracker?.phase == VmBootTracker.Phase.READY
+            bootTracker?.stopped()
+            finalState = if (stopping) "VM stopped (QEMU exit $exitCode)."
+            else if (!guestReady) "Guest boot failed: QEMU exited before the shell was ready (exit $exitCode)."
+            else "VM exited without a host shutdown request (QEMU exit $exitCode)."
         } catch (failure: Exception) {
             Log.e(TAG, "Unable to run QEMU-Henge VM", failure)
-            updateState("VM failed: ${failure.message ?: failure.javaClass.simpleName}")
+            finalState = "VM failed: ${failure.message ?: failure.javaClass.simpleName}"
         } finally {
             synchronized(lock) {
                 process?.takeIf { it.isAlive }?.destroyForcibly()
@@ -220,6 +257,7 @@ class LocalVmService : Service() {
             }
             socketFile.delete()
             qmpPath = null
+            finalState?.let(::updateState)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -227,38 +265,103 @@ class LocalVmService : Service() {
 
     private fun pumpOutput(child: Process) {
         try {
-            InputStreamReader(child.inputStream, StandardCharsets.UTF_8).use { reader ->
+            openLog(serialLog()).use { log ->
+              InputStreamReader(child.inputStream, StandardCharsets.UTF_8).use { reader ->
                 val buffer = CharArray(2048)
-                val bootMarkers = StringBuilder()
-                var lastBootStage = ""
+                var logWritable = log != null
                 while (true) {
                     val count = reader.read(buffer)
                     if (count < 0) break
                     val text = String(buffer, 0, count)
-                    mainHandler.post { listeners.forEach { it.onVmOutput(text) } }
-                    bootMarkers.append(text)
-                    if (bootMarkers.length > BOOT_MARKER_BUFFER) {
-                        bootMarkers.delete(0, bootMarkers.length - BOOT_MARKER_BUFFER)
+                    if (logWritable) {
+                        try {
+                            log?.write(text.toByteArray(StandardCharsets.UTF_8))
+                        } catch (failure: Exception) {
+                            logWritable = false
+                            noteLogFailure("Guest serial log is incomplete", failure)
+                        }
                     }
-                    val output = bootMarkers.toString()
-                    val (stage, message) = when {
-                        output.contains("Welcome to Alpine Linux") || output.contains("login:") ->
-                            "alpine" to "VM running: Alpine Linux ARM64 userspace is starting."
-                        output.contains("Run /init as init process") ->
-                            "init" to "VM running: Linux kernel started ARM64 userspace."
-                        output.contains("Linux version ") ->
-                            "kernel" to "VM running: Linux kernel output received."
-                        else -> "" to ""
+                    queueConsoleOutput(text)
+                    synchronized(lock) {
+                        val tracker = bootTracker ?: return
+                        val observation = tracker.accept(text)
+                        when (observation.phase) {
+                            VmBootTracker.Phase.KERNEL -> updateState("Guest kernel booting.")
+                            VmBootTracker.Phase.USERSPACE -> updateState(
+                                "Guest userspace starting; if prompted, sign in on the serial console."
+                            )
+                            VmBootTracker.Phase.SHELL -> updateState("Guest shell starting; checking interaction.")
+                            VmBootTracker.Phase.READY -> updateState("Guest ready: serial shell handshake succeeded.")
+                            VmBootTracker.Phase.FAILED -> updateState("Guest boot failed: kernel panic. Export VM logs.")
+                            else -> Unit
+                        }
+                        if (observation.sendProbe && !stopping) sendConsoleInput(tracker.probeCommand)
                     }
-                    if (stage.isNotEmpty() && stage != lastBootStage) {
-                        lastBootStage = stage
-                        updateState(message)
+                }
+              }
+            }
+        } catch (failure: Exception) {
+            noteLogFailure("Guest serial log is incomplete", failure)
+            if (!stopping) updateState("Guest console disconnected: ${failure.message}")
+        }
+    }
+
+    private fun pumpErrors(child: Process) {
+        try {
+            child.errorStream.use { input ->
+                openLog(emulatorLog()).use { output ->
+                    val buffer = ByteArray(8192)
+                    var writable = output != null
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (writable) {
+                            try {
+                                output?.write(buffer, 0, count)
+                            } catch (failure: Exception) {
+                                writable = false
+                                noteLogFailure("Emulator log is incomplete", failure)
+                            }
+                        }
+
                     }
                 }
             }
         } catch (failure: Exception) {
-            if (!stopping) updateState("Guest console disconnected: ${failure.message}")
+            noteLogFailure("Emulator log is incomplete", failure)
         }
+    }
+
+    private fun openLog(file: File): FileOutputStream? = try {
+        FileOutputStream(file, true)
+    } catch (failure: Exception) {
+        noteLogFailure("Unable to open ${file.name}; log is incomplete", failure)
+        null
+    }
+
+    private fun noteLogFailure(message: String, failure: Exception) {
+        logWarning = "$message: ${failure.message ?: failure.javaClass.simpleName}"
+        Log.e(TAG, message, failure)
+    }
+
+    private fun queueConsoleOutput(text: String) {
+        synchronized(consoleLock) {
+            pendingConsole.append(text)
+            if (pendingConsole.length > MAX_PENDING_CONSOLE) {
+                pendingConsole.delete(0, pendingConsole.length - MAX_PENDING_CONSOLE)
+            }
+            if (consoleUpdateScheduled) return
+            consoleUpdateScheduled = true
+        }
+        mainHandler.postDelayed({
+            val output = synchronized(consoleLock) {
+                val value = pendingConsole.toString()
+                pendingConsole.setLength(0)
+                consoleUpdateScheduled = false
+                value
+            }
+            listeners.forEach { it.onVmOutput(output) }
+        }, CONSOLE_UPDATE_INTERVAL_MS)
     }
 
     private fun readEmulatorVersion(emulator: File): String {
@@ -304,7 +407,7 @@ class LocalVmService : Service() {
             if (!child.isAlive) return false
             val socket = LocalSocket()
             try {
-                socket.connect(LocalSocketAddress(socketFile.absolutePath))
+                socket.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
                 val reader = BufferedReader(
                     InputStreamReader(socket.inputStream, StandardCharsets.UTF_8)
                 )
@@ -314,7 +417,11 @@ class LocalVmService : Service() {
                 socket.outputStream.write('\n'.code)
                 socket.outputStream.flush()
                 reader.readLine()
-                qmpSocket = socket
+                val shutdownRequested = synchronized(lock) {
+                    qmpSocket = socket
+                    stopping
+                }
+                if (shutdownRequested) sendQmp("""{"execute":"system_powerdown"}""")
                 return true
             } catch (_: Exception) {
                 try {
@@ -323,7 +430,7 @@ class LocalVmService : Service() {
                 Thread.sleep(QMP_RETRY_MS)
             }
         }
-        if (child.isAlive) updateState("Guest console is available; QMP shutdown channel did not connect.")
+        if (child.isAlive) Log.w(TAG, "QMP shutdown channel did not connect.")
         return false
     }
 
@@ -407,6 +514,8 @@ class LocalVmService : Service() {
         private const val VERSION_TIMEOUT_SECONDS = 5L
         private const val MAX_VERSION_OUTPUT_BYTES = 8192
         private const val MAX_ERROR_CHARACTERS = 512
-        private const val BOOT_MARKER_BUFFER = 4096
+        private const val BOOT_TIMEOUT_MS = 180_000L
+        private const val MAX_PENDING_CONSOLE = 64 * 1024
+        private const val CONSOLE_UPDATE_INTERVAL_MS = 100L
     }
 }

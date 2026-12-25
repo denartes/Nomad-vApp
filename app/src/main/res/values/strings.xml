@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 <!-- Copyright (C) 2026 denartes -->
 <resources>
+    <string name="vm_export_logs">Export VM serial and emulator logs</string>
     <string name="app_name">Nomad vApp</string>
     <string name="probe_disclaimer">Native feasibility probes. A running Linux guest uses the packaged QEMU-Henge system emulator locally.</string>
     <string name="vm_status">Provision the Alpine ARM64 guest runtime before first start.</string>
