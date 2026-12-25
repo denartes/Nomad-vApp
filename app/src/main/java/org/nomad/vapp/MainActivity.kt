@@ -92,7 +92,9 @@ class MainActivity : Activity() {
                     updateRows()
                     statusView.text = "Running: ${spec.title}"
                 }
-                val result = runner.run(spec)
+                val result = runner.run(spec) { progress ->
+                    runOnUiThread { statusView.text = "${spec.title}: $progress" }
+                }
                 runOnUiThread {
                     results[spec.id] = result
                     updateRows()

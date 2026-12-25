@@ -1,15 +1,15 @@
 # Roadmap
 
-1. Verify the clean GitHub Actions build, install its APK on the target device,
-   and share the full probe diagnostics.
-2. Use those device results to decide whether direct Linux execution, an
-   alternative loader, or a different architecture is technically and legally
-   viable. Do not infer PRoot viability from a child `ptrace` pass alone.
-3. If a compliant path is demonstrated, implement authenticated, recoverable
-   rootfs provisioning and a real ARM64 runtime with observable process
-   lifecycle. Test actual Linux commands from the runtime.
-4. Evaluate licence-compatible embedded X11 integration and demonstrate one
-   unmodified graphical application with input and lifecycle handling.
-5. Only after the PoC, consider reusable layers, app management and launcher
-   integration. Windows, CPU translation, audio and GPU acceleration remain
-   future work.
+1. Verify CI's Cortex archive checksum and provenance checks, build the debug
+   APK, and install it on the stock target Galaxy S25.
+2. Provision Debian 12 ARM64 and run every existing and Cortex-specific
+   diagnostic. The decisive gate is actual static ARM64 and dynamically linked
+   glibc execution on Android 15 with target SDK 35; neither compilation nor
+   emulator results substitute for this evidence.
+3. Investigate any failed execution without silently switching to PRoot, CPU
+   emulation, root, ADB, or another disallowed mechanism.
+4. After native execution is validated, evaluate licence-compatible embedded
+   display/input support and demonstrate one unmodified graphical application.
+5. Only after the proof of concept, consider production layer composition,
+   application management and launcher integration. Windows, CPU translation,
+   audio and GPU acceleration remain future work.

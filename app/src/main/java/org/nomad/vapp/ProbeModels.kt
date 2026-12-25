@@ -88,6 +88,20 @@ object ProbeCatalog {
         ProbeSpec("android-linker", "Explicit linker experiment", "invoke Android linker64 with the glibc ELF"),
         ProbeSpec("proot-loader", "PRoot-compatible loader", "loader availability inspection; no PRoot binary bundled"),
         ProbeSpec("userspace-loader", "Userspace ELF loader", "loader availability inspection; no ELF loader bundled"),
-        ProbeSpec("qemu-user", "QEMU user-mode", "loader availability inspection; no QEMU binary bundled")
+        ProbeSpec("qemu-user", "QEMU user-mode", "loader availability inspection; no QEMU binary bundled"),
+        ProbeSpec("cortex-runtime", "Cortex runtime and version", "Cortex v1.30.12 standalone ARM64 launcher"),
+        ProbeSpec("cortex-integrity", "Cortex runtime library integrity", "SHA-256 verification of extracted Cortex ARM64 libraries"),
+        ProbeSpec("debian-provision", "Debian 12 ARM64 rootfs provisioning", "Pinned official Debian OCI image with digest verification"),
+        ProbeSpec("cortex-prepare", "Cortex rootfs compatibility preparation", "Cortex --prepare updates the Debian runtime filesystem"),
+        ProbeSpec("cortex-static", "Cortex static ARM64 execution", "Cortex standalone launcher and ELF runner"),
+        ProbeSpec("cortex-glibc", "Cortex dynamically linked glibc execution", "Cortex standalone launcher with Debian glibc"),
+        ProbeSpec("debian-identification", "Debian distribution identification", "Cortex shell reading Debian /etc/os-release"),
+        ProbeSpec("cortex-shell", "Cortex shell, arguments and environment", "Cortex ProcessBuilder with guest cwd and environment"),
+        ProbeSpec("cortex-children", "Cortex child-process creation", "Nested shell process through Cortex"),
+        ProbeSpec("cortex-paths", "Cortex filesystem path translation", "Cortex preload hook translating guest absolute paths"),
+        ProbeSpec("cortex-temp-files", "Cortex temporary file lifecycle", "Guest file creation, read and deletion"),
+        ProbeSpec("cortex-persistence", "Rootfs persistence across app restart", "Persistent guest file verified after process restart"),
+        ProbeSpec("debian-packages", "Debian package database access", "Cortex access to /var/lib/dpkg/status"),
+        ProbeSpec("cortex-termination", "Cortex process termination and cleanup", "Timeout, child termination and /proc cleanup verification")
     )
 }

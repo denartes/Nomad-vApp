@@ -2,36 +2,53 @@
 
 ## Automated
 
-CI is configured to run Android lint, ELF parser unit tests and `assembleDebug`
-from a clean checkout, then upload the APK and build diagnostics. A successful
-CI run is not claimed until the workflow reports one. An APK build alone does
-not validate Linux execution. Kotlin sources were compiled against the
-installed API 35 SDK, the NDK native sources built with CMake, and Linux ELF
-assets were cross-built twice with identical hashes in the investigation
-environment. Google Maven resolution blocked the complete Gradle/APK build
-there.
+CI verifies the Cortex v1.30.12 release ZIP against its pinned SHA-256 and
+GitHub Actions provenance (release repository, workflow, tag and source commit)
+before staging its ARM64 native libraries. Any download, checksum,
+attestation, extraction, or architecture check failure stops the build. The
+workflow then runs Android lint, unit tests and a debug APK build and uploads
+the APK and diagnostics.
 
-## Physical-device acceptance
+Focused unit tests exercise safe Debian tar extraction, including regular
+files, symlinks, hard-link copying, directory traversal and escaping-link
+rejection. Existing ELF parser and diagnostic-model tests remain in place.
+These tests and a successful Android build do not establish device execution.
 
-All device-specific results remain **not tested**. The developer should install
-the workflow APK and use its controls directly (no ADB or terminal is needed):
+## Device acceptance
 
-1. Install on stock, locked Galaxy S25 SM-S931B, Android 15, One UI 7. Run All
-   and verify no test prevents later tests from completing. Run individual
-   tests, clear results, copy diagnostics and share diagnostics.
-2. Save diagnostics with APK version and device build. Confirm the environment
-   probe reports API 35, target SDK 35, device properties, ABI, kernel, UID,
-   SELinux context where accessible, paths, `/proc` restrictions and relevant
-   mount entries.
-3. Inspect each test's state, errno, stdout/stderr, exit status and duration.
-   Distinguish `execve` denial from missing interpreter, linker error, missing
-   library, and a process that ran but returned nonzero. A pass for the Android
-   ELF does not prove Linux ELF execution works.
-4. Share the results with the maintainer. No device-specific restriction or
-   working mechanism is confirmed by repository code or CI. Runtime commands,
-   rootfs persistence, GUI, input, stop/relaunch and target acceptance remain
-   future work.
+No physical-device test is claimed by this repository. Install the workflow's
+debug APK on a stock, locked Samsung Galaxy S25 running Android 15 with target
+SDK 35; no ADB, wireless debugging, root, bootloader changes, external app or
+Android security-setting changes are required.
 
-Execution feasibility gates and failure evidence are described in the
-[investigation](TECHNICAL-INVESTIGATION.md). Probe results are device evidence,
-not proof of overall runtime or graphical-application acceptance.
+1. Run existing diagnostics first and confirm JNI, Android executable,
+filesystem, memory mapping, ptrace and Linux ELF controls still execute or
+report their actual unsupported/failure status.
+2. Run **Cortex runtime and version** and **Cortex runtime library integrity**.
+   Confirm Cortex v1.30.12 and each extracted library's SHA-256 are reported.
+3. Run **Debian 12 ARM64 rootfs provisioning** with network available. The app
+   reports download/extraction progress, verifies the pinned official OCI
+   manifest and layer digests, retains the compressed source image separately,
+   and installs under private application storage.
+4. Run **Cortex rootfs compatibility preparation**, **Debian distribution
+   identification**, then each static ARM64, dynamic glibc, shell, child
+   process, filesystem translation, temporary-file, package database and
+   termination test. Preserve all exported command arguments, stdout, stderr,
+   status, timing and failure details.
+5. The first persistence probe writes a guest file and reports **Not tested**.
+   Fully close/restart the app, run it again, and confirm it reads the file
+   from the previous Android process. A same-process run cannot pass this test.
+6. Run All, then copy/share diagnostics. Results are observations, not claims
+   of application isolation or general Debian compatibility.
+
+Successful static ARM64 and dynamically linked glibc execution on this target
+is the final feasibility gate. Any failure is a blocker for investigation;
+do not substitute PRoot, CPU emulation or an unsupported execution path.
+
+## Limitations
+
+Cortex guest identities are simulated, not Android security boundaries.
+Programs execute with the app's UID and permissions. Cortex does not provide
+namespaces, mounts, real root, systemd, or isolation. Do not install arbitrary
+software into the rootfs during this proof of concept; upstream documents that
+glibc updates can undo its Android compatibility patches.
