@@ -4,14 +4,22 @@ import android.content.Context
 import android.os.Build
 import android.os.Process
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.UUID
+
+private object CortexProcessIdentity {
+    val value: String = UUID.randomUUID().toString()
+}
 
 class ProbeRunner(private val context: Context) {
     private val nativeProbe by lazy { NativeProbe(context) }
+    private val cortexBackend by lazy { CortexRuntimeBackend(context) }
 
-    fun run(spec: ProbeSpec): ProbeResult {
+    fun run(spec: ProbeSpec, onProgress: (String) -> Unit = {}): ProbeResult {
         val started = System.nanoTime()
         val (state, details) = try {
-            execute(spec)
+            execute(spec, onProgress)
         } catch (failure: Throwable) {
             ProbeState.FAILED to "Unexpected probe error: ${failure.javaClass.name}: " +
                 "${failure.message ?: "<no message>"}\n"
@@ -20,7 +28,7 @@ class ProbeRunner(private val context: Context) {
         return ProbeResult(spec, state, details, duration)
     }
 
-    private fun execute(spec: ProbeSpec): Pair<ProbeState, String> = when (spec.id) {
+    private fun execute(spec: ProbeSpec, onProgress: (String) -> Unit): Pair<ProbeState, String> = when (spec.id) {
         "environment" -> ProbeState.PASSED to inspectEnvironment()
         "jni" -> {
             val value = nativeProbe.nativeDeterministicResult()
@@ -67,6 +75,22 @@ class ProbeRunner(private val context: Context) {
             "QEMU user-mode",
             listOf("qemu-aarch64", "qemu-aarch64-static")
         )
+        "cortex-runtime" -> testCortexRuntime()
+        "cortex-integrity" -> testCortexIntegrity()
+        "debian-provision" -> testDebianProvisioning(onProgress)
+        "cortex-prepare" -> testCortexPreparation(onProgress)
+        "cortex-static" -> testCortexLinuxElf("linux-static", "LINUX_STATIC_OK", onProgress)
+        "cortex-glibc" -> testCortexLinuxElf(
+            "linux-glibc-dynamic", "LINUX_GLIBC_DYNAMIC_OK", onProgress
+        )
+        "debian-identification" -> testDebianIdentification(onProgress)
+        "cortex-shell" -> testCortexShell(onProgress)
+        "cortex-children" -> testCortexChildren(onProgress)
+        "cortex-paths" -> testCortexPathTranslation(onProgress)
+        "cortex-temp-files" -> testCortexTemporaryFiles(onProgress)
+        "cortex-persistence" -> testCortexPersistence(onProgress)
+        "debian-packages" -> testDebianPackageDatabase(onProgress)
+        "cortex-termination" -> testCortexTermination(onProgress)
         else -> ProbeState.NOT_TESTED to "Unknown test identifier: ${spec.id}\n"
     }
 
@@ -288,6 +312,320 @@ class ProbeRunner(private val context: Context) {
         }
     }
 
+    private fun testCortexRuntime(): Pair<ProbeState, String> {
+        if (Build.SUPPORTED_ABIS.none { it == "arm64-v8a" }) {
+            return ProbeState.UNSUPPORTED to "This APK contains only the ARM64 Cortex runtime.\n"
+        }
+        if (!cortexBackend.isAvailable()) {
+            return ProbeState.FAILED to "Cortex v1.30.12 runtime libraries are missing from " +
+                "${context.applicationInfo.nativeLibraryDir}.\n"
+        }
+        val result = cortexBackend.version()
+        val output = formatCortexExecution(result)
+        val reportsVersion = result.standardOutput.contains(CortexRuntimeBackend.RUNTIME_VERSION) ||
+            result.standardError.contains(CortexRuntimeBackend.RUNTIME_VERSION)
+        return state(result.exitStatus == 0 && !result.timedOut && reportsVersion, output)
+    }
+
+    private fun testCortexIntegrity(): Pair<ProbeState, String> {
+        if (!cortexBackend.isAvailable()) {
+            return ProbeState.FAILED to "Cortex runtime components are unavailable.\n"
+        }
+        val results = cortexBackend.verifyRuntimeLibraries()
+        val passed = results.all { (_, status) -> status.startsWith("verified:") }
+        return state(
+            passed,
+            "Runtime version=${CortexRuntimeBackend.RUNTIME_VERSION}\n" +
+                results.joinToString(separator = "\n") { (name, status) ->
+                    "SHA-256 library=$name $status"
+                } + "\n"
+        )
+    }
+
+    private fun testDebianProvisioning(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val provisioner = CortexRootfsProvisioner(context, onProgress)
+        val rootfs = provisioner.provision()
+        val passed = provisioner.isProvisioned(rootfs) && provisioner.imageLayerIsVerified()
+        return state(
+            passed,
+            "Rootfs path=${rootfs.absolutePath}\n" +
+                "Original OS image path=${File(context.filesDir, "os-images/debian-12-arm64-rootfs-layer.tar.gz").absolutePath}\n" +
+                "Pinned Debian manifest=${CortexRootfsProvisioner.IMAGE_MANIFEST_DIGEST}\n" +
+                "Pinned layer=${CortexRootfsProvisioner.IMAGE_LAYER_DIGEST}\n" +
+                "Image digest verified=${provisioner.imageLayerIsVerified()}\n"
+        )
+    }
+
+    private fun testCortexPreparation(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val provisioner = CortexRootfsProvisioner(context, onProgress)
+        if (!provisioner.isProvisioned()) {
+            return ProbeState.NOT_TESTED to
+                "Debian 12 rootfs is not provisioned; run the Debian provisioning test first.\n"
+        }
+        val result = cortexBackend.prepareRootfs(provisioner.rootfs)
+        return state(
+            result.exitStatus == 0 && !result.timedOut,
+            "Cortex --prepare modifies the private rootfs (hook installation, glibc syscall " +
+                "patching and absolute-link preparation).\n" + formatCortexExecution(result)
+        )
+    }
+
+    private fun testCortexLinuxElf(
+        assetName: String,
+        expectedOutput: String,
+        onProgress: (String) -> Unit
+    ): Pair<ProbeState, String> {
+        val provisioner = CortexRootfsProvisioner(context, onProgress)
+        if (!provisioner.isProvisioned()) {
+            return ProbeState.NOT_TESTED to
+                "Debian 12 rootfs is not provisioned; run the Debian provisioning test first.\n"
+        }
+        val binary = copyAsset(assetName)
+        val integrity = verifyAsset(binary)
+        if (!integrity.first) {
+            return ProbeState.FAILED to "Probe ELF integrity verification failed.\n${integrity.second}"
+        }
+        val info = ElfInspector.inspect(binary)
+        if (info.machine != ELF_MACHINE_AARCH64 ||
+            (assetName == "linux-static" && info.interpreter != null) ||
+            (assetName == "linux-glibc-dynamic" &&
+                info.interpreter != "/lib/ld-linux-aarch64.so.1")
+        ) {
+            return ProbeState.FAILED to
+                "Probe ELF architecture or interpreter did not match the expected ARM64 test.\n" +
+                "${info.describe()}\n${integrity.second}"
+        }
+        val guestBinary = File(provisioner.rootfs, "tmp/nomad-${assetName}-cortex")
+        guestBinary.parentFile?.mkdirs()
+        binary.inputStream().use { input ->
+            FileOutputStream(guestBinary).use { output -> input.copyTo(output) }
+        }
+        val chmod = nativeProbe.nativeChmod(guestBinary.absolutePath, OWNER_RWX)
+        if (!chmod.contains("return=0")) {
+            return ProbeState.FAILED to "Cortex probe ELF could not be made executable.\n" +
+                "${info.describe()}\n${integrity.second}$chmod"
+        }
+        val command = "/tmp/${guestBinary.name}"
+        val result = cortexBackend.execute(
+            LinuxExecutionRequest(provisioner.rootfs, command, timeoutMs = EXEC_TIMEOUT_MS.toLong())
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput.contains(expectedOutput)
+        return state(
+            passed,
+            "Guest ELF=$command\nRootfs path=${provisioner.rootfs.absolutePath}\n" +
+                "${info.describe()}\n${integrity.second}$chmod" +
+                formatCortexExecution(result)
+        )
+    }
+
+    private fun testDebianIdentification(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress)
+            ?: return notProvisioned()
+        val result = cortexShell(
+            rootfs,
+            listOf("-c", "cat /etc/os-release"),
+            timeoutMs = EXEC_TIMEOUT_MS.toLong()
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput.contains("ID=debian") &&
+            result.standardOutput.contains("VERSION_ID=\"12\"")
+        return state(passed, formatCortexExecution(result))
+    }
+
+    private fun testCortexShell(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val result = cortexBackend.execute(
+            LinuxExecutionRequest(
+                rootfs = rootfs,
+                executable = "/bin/sh",
+                arguments = listOf(
+                    "-c",
+                    "IFS= read -r input; printf '%s|%s|%s' " +
+                        "\"\$NOMAD_CORTEX_ENV\" \"\$PWD\" \"\$input\""
+                ),
+                environment = mapOf("NOMAD_CORTEX_ENV" to "guest-visible"),
+                workingDirectory = "/tmp",
+                standardInput = "stdin-visible\n".toByteArray(),
+                timeoutMs = EXEC_TIMEOUT_MS.toLong()
+            )
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput == "guest-visible|/tmp|stdin-visible"
+        return state(passed, formatCortexExecution(result))
+    }
+
+    private fun testCortexChildren(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val result = cortexShell(
+            rootfs,
+            listOf("-c", "/bin/sh -c 'printf CHILD_PROCESS_OK'"),
+            timeoutMs = EXEC_TIMEOUT_MS.toLong()
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput == "CHILD_PROCESS_OK"
+        return state(passed, formatCortexExecution(result))
+    }
+
+    private fun testCortexPathTranslation(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val result = cortexShell(
+            rootfs,
+            listOf("-c", "test -r /etc/os-release && test -x /usr/bin/env && pwd"),
+            workingDirectory = "/tmp"
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput.trim() == "/tmp"
+        return state(
+            passed,
+            "Checks guest absolute paths /etc/os-release and /usr/bin/env while cwd is /tmp.\n" +
+                formatCortexExecution(result)
+        )
+    }
+
+    private fun testCortexTemporaryFiles(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val guestPath = "/tmp/nomad-cortex-temp-${System.currentTimeMillis()}"
+        val result = cortexShell(
+            rootfs,
+            listOf(
+                "-c",
+                "printf TEMP_FILE_OK > '$guestPath' && " +
+                    "test \"\$(cat '$guestPath')\" = TEMP_FILE_OK && " +
+                    "rm '$guestPath' && test ! -e '$guestPath' && printf TEMP_FILE_REMOVED"
+            )
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput == "TEMP_FILE_REMOVED" &&
+            !File(rootfs, guestPath.removePrefix("/")).exists()
+        return state(passed, formatCortexExecution(result))
+    }
+
+    private fun testCortexPersistence(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val preferences = context.getSharedPreferences(PERSISTENCE_PREFS, Context.MODE_PRIVATE)
+        val currentPid = Process.myPid()
+        val currentInstance = CortexProcessIdentity.value
+        val previousPid = preferences.getInt(PERSISTENCE_PID_KEY, -1)
+        val previousInstance = preferences.getString(PERSISTENCE_INSTANCE_KEY, null)
+        val guestFile = "/tmp/nomad-cortex-persistent-probe"
+        val restarted = previousInstance != null && previousInstance != currentInstance
+        val result = if (restarted) {
+            cortexShell(rootfs, listOf("-c", "cat '$guestFile'"))
+        } else {
+            cortexShell(
+                rootfs,
+                listOf("-c", "printf PERSISTENT_GUEST_FILE > '$guestFile' && cat '$guestFile'")
+            )
+        }
+        val savedInstance = preferences.edit()
+            .putInt(PERSISTENCE_PID_KEY, currentPid)
+            .putString(PERSISTENCE_INSTANCE_KEY, currentInstance)
+            .commit()
+        if (!savedInstance) {
+            return ProbeState.FAILED to
+                "Could not persist the app process identity needed to verify restart persistence.\n" +
+                formatCortexExecution(result)
+        }
+        if (!restarted) {
+            val persisted = result.exitStatus == 0 && result.standardOutput == "PERSISTENT_GUEST_FILE"
+            return (if (persisted) ProbeState.NOT_TESTED else ProbeState.FAILED) to
+                "The persistent guest file was ${if (persisted) "written" else "not written"} in " +
+                "Android process PID=$currentPid. Restart the app and rerun this probe to verify " +
+                "cross-process persistence; this run cannot claim restart persistence.\n" +
+                formatCortexExecution(result)
+        }
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput == "PERSISTENT_GUEST_FILE"
+        return state(
+            passed,
+            "Previous Android process PID=$previousPid current PID=$currentPid; " +
+                "persistent guest file=$guestFile\n" + formatCortexExecution(result)
+        )
+    }
+
+    private fun testDebianPackageDatabase(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val result = cortexShell(
+            rootfs,
+            listOf("-c", "test -r /var/lib/dpkg/status && head -n 1 /var/lib/dpkg/status")
+        )
+        val passed = result.exitStatus == 0 && !result.timedOut &&
+            result.standardOutput.startsWith("Package:")
+        return state(passed, formatCortexExecution(result))
+    }
+
+    private fun testCortexTermination(onProgress: (String) -> Unit): Pair<ProbeState, String> {
+        val rootfs = requireProvisionedRootfs(onProgress) ?: return notProvisioned()
+        val result = cortexBackend.execute(
+            LinuxExecutionRequest(
+                rootfs = rootfs,
+                executable = "/bin/sh",
+                arguments = listOf("-c", "sleep 30 & echo CHILD_PID=\$!; wait"),
+                timeoutMs = TERMINATION_TIMEOUT_MS
+            )
+        )
+        val childPid = result.standardOutput.lineSequence()
+            .firstOrNull { it.startsWith("CHILD_PID=") }
+            ?.substringAfter('=')
+            ?.toIntOrNull()
+        val childProcess = childPid?.let { File("/proc/$it") }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (childProcess?.exists() == true && System.nanoTime() < deadline) {
+            Thread.sleep(50)
+        }
+        val childGone = childPid != null && childProcess?.exists() == false
+        val passed = result.timedOut && result.exitStatus == null &&
+            result.terminatedChildCount > 0 && childGone
+        return state(
+            passed,
+            "Observed guest child PID=${childPid ?: "<not captured>"} " +
+                "present_after_cleanup=${childProcess?.exists() ?: "<unknown>"}\n" +
+                formatCortexExecution(result)
+        )
+    }
+
+    private fun cortexShell(
+        rootfs: File,
+        arguments: List<String>,
+        workingDirectory: String = "/",
+        timeoutMs: Long = LinuxExecutionRequest.DEFAULT_TIMEOUT_MS
+    ): LinuxExecutionResult = cortexBackend.execute(
+        LinuxExecutionRequest(
+            rootfs = rootfs,
+            executable = "/bin/sh",
+            arguments = arguments,
+            workingDirectory = workingDirectory,
+            timeoutMs = timeoutMs
+        )
+    )
+
+    private fun requireProvisionedRootfs(onProgress: (String) -> Unit): File? {
+        val provisioner = CortexRootfsProvisioner(context, onProgress)
+        return provisioner.rootfs.takeIf(provisioner::isProvisioned)
+    }
+
+    private fun notProvisioned() =
+        ProbeState.NOT_TESTED to
+            "Debian 12 rootfs is not provisioned; run the Debian provisioning test first.\n"
+
+    private fun formatCortexExecution(result: LinuxExecutionResult): String = buildString {
+        appendLine("Execution mechanism: Cortex v${CortexRuntimeBackend.RUNTIME_VERSION} standalone launcher")
+        appendLine("Actual command arguments (JSON): ${org.json.JSONArray(result.command)}")
+        appendLine("Android process PID=${result.hostPid ?: "<unavailable>"}")
+        appendLine("Elapsed time: ${result.durationMs}ms")
+        appendLine("Timed out: ${result.timedOut}")
+        appendLine("Terminated child processes observed: ${result.terminatedChildCount}")
+        appendLine("Output truncated: ${result.outputTruncated}")
+        appendLine("stdout:")
+        appendLine(result.standardOutput)
+        appendLine("stderr:")
+        appendLine(result.standardError)
+        appendLine("exit_status=${result.exitStatus ?: "<not exited or timed out>"}")
+        result.failure?.let { appendLine("Failure: $it") }
+        result.inputFailure?.let { appendLine("Standard input failure: $it") }
+    }
+
     private fun copyAsset(name: String): File {
         val directory = File(context.filesDir, "probe-binaries")
         check(directory.exists() || directory.mkdirs()) { "Unable to create ${directory.absolutePath}" }
@@ -325,6 +663,10 @@ class ProbeRunner(private val context: Context) {
         private const val JNI_EXPECTED = 0x4e4f4d41
         private const val APK_EXECUTABLE = "libnomad_apk_exec.so"
         private const val EXEC_TIMEOUT_MS = 5_000
+        private const val TERMINATION_TIMEOUT_MS = 750L
+        private const val PERSISTENCE_PREFS = "cortex_diagnostics"
+        private const val PERSISTENCE_PID_KEY = "last_cortex_persistence_probe_pid"
+        private const val PERSISTENCE_INSTANCE_KEY = "last_cortex_persistence_probe_instance"
         private const val ELF_MACHINE_AARCH64 = 183
         private const val OWNER_RWX = 0x1c0
     }

@@ -1,6 +1,7 @@
 package org.nomad.vapp
 
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ProbeModelsTest {
@@ -37,5 +38,32 @@ class ProbeModelsTest {
         assertTrue(diagnostics.contains("Standard output: <not applicable; no child process>"))
         assertTrue(diagnostics.contains("Standard error: <not applicable; no child process>"))
         assertTrue(diagnostics.contains("Exit status: <not applicable; no child process>"))
+    }
+
+    @Test
+    fun cortexDiagnosticsExtendTheExistingProbeCatalog() {
+        val identifiers = ProbeCatalog.all.map(ProbeSpec::id)
+
+        assertTrue(identifiers.containsAll(listOf(
+            "environment",
+            "jni",
+            "linux-static",
+            "linux-glibc",
+            "cortex-runtime",
+            "cortex-integrity",
+            "debian-provision",
+            "cortex-prepare",
+            "cortex-static",
+            "cortex-glibc",
+            "debian-identification",
+            "cortex-shell",
+            "cortex-children",
+            "cortex-paths",
+            "cortex-temp-files",
+            "cortex-persistence",
+            "debian-packages",
+            "cortex-termination"
+        )))
+        assertEquals(identifiers.size, identifiers.toSet().size)
     }
 }

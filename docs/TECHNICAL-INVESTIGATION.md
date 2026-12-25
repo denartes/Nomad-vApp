@@ -1,167 +1,120 @@
-# Technical investigation
+# Cortex and Debian runtime investigation
 
-## Evidence status
+## Evidence and validation status
 
-The Android app now includes the executable probes listed below. Implementing
-a probe does not mean its capability passed. **No Galaxy S25/Android 15 result
-has been supplied or confirmed**, and this document does not claim that any
-mechanism works on that device. Copy/share the installed APK diagnostics to
-record device-specific evidence.
+The implementation integrates the standalone Cortex v1.30.12 ARM64 runtime
+behind `LinuxExecutionBackend`, provisions a Debian 12 ARM64 root filesystem,
+and adds independent Cortex diagnostics. Existing Android and Linux feasibility
+probes remain present. Compilation, lint, unit tests, attestation verification
+and device execution are separate checks; none implies another. No physical
+Galaxy S25 execution result is claimed. In particular, execution of both the
+static Linux ELF and dynamically linked glibc ELF on that device remains the
+acceptance gate.
 
-- **Documented/upstream evidence:** Android-target executable restrictions and
-  Termux/PRoot behavior summarized below, with upstream references.
-- **Hypotheses to measure:** the impact of target SDK 35, Samsung SELinux and
-  filesystem mount policies, child tracing, executable mappings and the
-  Android linker on these exact probes.
-- **Implemented:** environment inspection, JNI call, packaged Android PIE,
-  writable-directory execution, executable mappings, child ptrace,
-  freestanding static Linux ELF, glibc dynamic Linux ELF and loader experiments.
-- **Physical validation:** every outcome above, including errno, still requires
-  a developer-run test on the target. No result has been supplied.
+## Cortex architecture
 
-The official Android developer documentation was unavailable from the initial
-investigation environment; the Android 10 restriction below is corroborated by
-the upstream Termux issue rather than independently confirmed against that page.
+The upstream [embedding guide](https://github.com/ssfuisu/cortex/blob/v1.30.12/docs/embedding.md),
+[technical description](https://github.com/ssfuisu/cortex/blob/v1.30.12/docs/TECHNICAL.md)
+and [v1.30.12 release](https://github.com/ssfuisu/cortex/releases/tag/v1.30.12)
+describe the standalone runtime package. `libcortex-run.so` is started from
+Android's extracted native-library directory. It performs rootfs preparation
+and uses `libcortex-exec.so` to load Linux ELF files. `libcortex-hook.so` is
+preloaded into guest programs to map rootfs paths and provide compatibility
+behavior. There is no PRoot, syscall tracing, VM or CPU emulation in this
+execution path. The app packages the three required ARM64 libraries; the
+optional PTY library is not used.
 
-## Implemented diagnostics
+The app passes rootfs path, guest working directory, simulated UID/GID,
+environment variables, executable and arguments directly to a `ProcessBuilder`.
+It captures stdin, stdout, stderr and exit status, enforces timeouts, and
+starts the process in a dedicated session and kills its process group on
+timeout, with a fallback to observed same-UID descendant cleanup. These guest
+identities are not Android privileges. All guest processes have the Android
+application's real UID, access and permissions.
 
-Each test has an independent UI control and Run All continues after failures.
-Outputs include identifiers, mechanism, paths, syscall results, errno, captured
-stdout/stderr and child exit/signal/timeout where applicable. Test duration
-and five-second child execution limits are reported. The UI supports copy,
-Android share and clear. Results are ephemeral and export as text.
+Cortex prepares a compatible rootfs by copying its hook into `/usr/lib`,
+patching glibc and `ld.so` calls to `set_robust_list`, `rseq` and `clone3` that
+conflict with Android seccomp, and converting selected absolute symlinks to
+relative links. Run Cortex with `--prepare` again if adding files that may add
+absolute symlinks. Keep the original downloaded OS image separate from its
+prepared writable rootfs, as this app does.
 
-The environment test reads Android build/API and target SDK, manufacturer/model,
-supported ABIs, kernel release, UID, SELinux context when accessible, app
-directories, selected `/proc/self/status` fields, and most-specific
-`/proc/self/mountinfo` rows for app directories.
+The upstream guide documents ARM64 Debian/Ubuntu-style glibc 2.36+ rootfs;
+Debian 12 is listed as tested. Alpine/musl is unsupported. Limitations include
+no namespaces, mounts, bind mounts, real root, systemd or application
+isolation, and static 32-bit path handling. Cortex's own app also installs
+wrappers and configures apt which are not part of this runtime package. Its
+guide recommends disabling apt's sandbox and holding glibc packages because
+package updates can replace the patched files. Nomad does not configure or run
+apt in this proof of concept.
 
-JNI is an in-process deterministic native call. APK-executable and writable
-directory probes run a small Android PIE in a forked child. Files/cache/code
-cache copies receive owner rwx permissions before `execve`; there is no attempt
-to move files to alternate executable locations. The exact `chmod(0700)` result
-and errno are recorded before execution. Native calls run in a private
-same-UID Android service process; child execution is additionally isolated and
-bounded. The runner reports `execve`
-errno through a close-on-exec error pipe and drains bounded stdout/stderr
-concurrently, killing/reaping timed-out child process groups.
+## Runtime and rootfs integrity
 
-The memory test separately reports anonymous RX `mmap`, RW-to-RX `mprotect`,
-file-backed RX mapping, and memfd-backed RX mapping, with controlled ARM64 code
-returning 42. No simultaneous writable+executable mapping is requested. The
-ptrace test forks only its own child, performs `PTRACE_TRACEME`, waits for stop,
-reads and modifies ARM64 registers, uses `PTRACE_SYSCALL` to observe `getpid`,
-then resumes/reaps the child with bounded waits. These tests are experiments,
-not isolation.
+The runtime archive URL, release version, Cortex source commit and published
+archive SHA-256 are pinned in `scripts/prepare-cortex-runtime.sh`. Android CI
+uses `gh attestation verify` and requires the expected Cortex repository,
+release workflow, source tag and source commit. The script fails closed on
+download, checksum, provenance, archive-integrity or ARM64 ELF verification
+failures. The GitHub Actions token is scoped to read attestations. A local
+build can verify the pinned SHA-256 without an attestation; only CI enables
+mandatory upstream provenance verification.
 
-Linux controls are built in CI from repository-owned source with pinned
-toolchain package versions. The static executable is freestanding ARM64 Linux
-syscall code without Bionic or glibc. The dynamic control is ARM64 glibc and
-requests `/lib/ld-linux-aarch64.so.1`. Checksums are packaged and verified
-before execution. The app separately tries the PT_INTERP path if present and
-an explicit `/system/bin/linker64` experiment. It does not bundle a glibc
-loader, PRoot, QEMU or another ELF loader; those controls report unsupported
-rather than claiming execution.
+The Debian rootfs is downloaded from Docker Hub's official `library/debian`
+OCI repository as a version-pinned Debian 12 ARM64 image, not from a PRoot
+runtime. The ARM64 OCI manifest, image configuration and single gzip layer
+SHA-256 digests are embedded in `CortexRootfsProvisioner`. The app verifies the
+raw manifest digest, config digest and ARM64 metadata, layer metadata,
+compressed byte count and layer digest. The compressed image
+remains under `filesDir/os-images/`; extraction is staged under private app
+storage and promoted only after validating Debian 12 and its package database.
+Interrupted `.part` downloads and staging trees are discarded and retried;
+an existing installed filesystem is not replaced until the new one validates.
 
-## Execution and packaging: blocking decision
+Tar extraction rejects absolute and parent-traversal archive paths, escaping
+symlink targets, paths traversing escaping links and unsupported special
+entries. It preserves symlinks and recreates hard-link contents as file copies,
+since Android apps cannot make hard links. Available storage is checked before
+download and expanded data is bounded. First-time provisioning requires
+network connectivity and substantial private storage. Debian package contents
+have their own license obligations; review them before redistributing a
+provisioned rootfs.
 
-- **Candidate:** ARM64 Linux userspace on the Android kernel, with a
-  Termux-compatible PRoot build for path translation. Native ARM64 guests do not
-  inherently need CPU translation. PRoot intercepts syscalls using `ptrace`;
-  it does not provide a kernel, real root, or security isolation.
-  [PRoot manual](https://github.com/termux/proot/blob/master/doc/proot/manual.txt),
-  [PRoot-Distro architecture and limitations](https://github.com/termux/proot-distro/blob/master/README.md).
-- **Evidence and blocker:** [Termux issue #1072](https://github.com/termux/termux-app/issues/1072)
-  documents the Android 10+ restriction on `execve` of executables in writable
-  app data for apps targeting API 29 or later. Its discussion describes an
-  APK/system-managed native-library packaging approach, not evidence that
-  arbitrary downloaded Debian executables work. The
-  [Termux configuration](https://github.com/termux/termux-app/blob/master/gradle.properties)
-  targets API 28. Its success cannot establish API 35 compatibility. SELinux,
-  linker namespaces, executable mappings and the glibc ELF interpreter and
-  shared libraries must also be verified for the exact packaging approach.
-  PRoot path rewriting alone does not demonstrate that these restrictions are
-  satisfied. Android's sandbox and SELinux remain enabled.
-- **Alternatives:** investigate bundling signed, preselected native binaries in
-  APK-managed native-library locations and a compatible loader, including their
-  libraries and process creation. This may limit dynamic installation and is
-  not yet shown to execute unmodified Debian binaries. A different, legitimate
-  userspace runtime may be evaluated with the same constraints. API 28 targeting,
-  root, ADB, undocumented writable executable paths and an external app are not
-  acceptable substitutes.
-- **Device gate:** on stock S25/API 35 with target SDK 35, test `ptrace` of a
-  child, executable mappings and a packaged native executable, then separately
-  demonstrate an unmodified dynamically linked ARM64 Linux executable and
-  child process. Record exact APK, device/build, paths, errors, SELinux denials
-  if available without elevated access, output and exit status. Failure is a
-  blocker, not evidence of compatibility. PRoot's tracing overhead and Android
-  process management, including [phantom-process restrictions](https://github.com/termux/termux-app#termux-app),
-  require measurement. No PRoot binary is included here.
+## Security and platform caveats
 
-## Root filesystem and application data
+Android target SDK stays at 35. Native libraries are packaged with legacy
+extraction because Cortex's launcher must be executable from the
+Android-managed native library directory; the guest executables are loaded
+through Cortex rather than directly executed from app data. The app's existing
+diagnostics continue to inspect runtime-specific device behavior.
 
-- **Candidate:** Debian ARM64 for its established packages, provided execution
-  and dependency licensing prove compatible. Alpine/musl is an alternative, but
-  does not remove Android execution restrictions. No distribution or asset is
-  selected or downloaded yet.
-- **Provisioning design to validate:** store versioned OS data in private
-  storage, with separate per-application data. Pin a trusted manifest/digest in
-  the APK or verify a signed manifest against a pinned key; a digest downloaded
-  from the same untrusted source alone is not authentication. Verify before
-  extraction, enforce size limits and reject traversal, escaping links, special
-  files and unsafe archive entries. Stage and atomically promote only complete
-  installations; preserve the previous version on failure. Plan updates,
-  rollback, disk-space checks and cleanup before shipping.
-- **Limitations and device gate:** Android filesystems, symlinks, permissions,
-  case sensitivity, root ownership and absent privileged mounts may not match a
-  Debian installation. Verify extraction, restart persistence, recovery from
-  interrupted installation and app-data separation on the target. These steps
-  do not solve the execution blocker.
+Root, bootloader unlocking, ADB, wireless debugging, companion applications
+and Android security-setting changes are neither required nor acceptable
+substitutes. A successful CI build or emulator test does not establish
+Galaxy S25/Android 15 compatibility. Record actual device command arguments,
+paths, outputs, errors and statuses. Treat any failed static or glibc execution
+as a blocker; do not silently switch to PRoot or emulation.
 
-## Embedded graphics and input
+Cortex is not an application sandbox. A Linux application is untrusted code
+running with the Nomad Android app's real privileges. Same-UID process cleanup
+is best-effort lifecycle management, not containment. Direct syscalls, Android
+seccomp, SELinux, filesystem behavior and individual application requirements
+can still limit compatibility.
 
-- **Candidate:** adapt an embedded local X11 server, subject to execution and
-  licensing gates. [Termux:X11](https://github.com/termux/termux-x11) is an
-  NDK-built X server, but upstream distributes an Android app and a companion
-  package; merely depending on those installed apps violates this project's
-  constraints. Its [source and submodules](https://github.com/termux/termux-x11/blob/master/.gitmodules)
-  must be audited and integrated into this APK before reuse can be claimed.
-  Sharing PRoot `/tmp` and `DISPLAY`, as upstream documents, is not proof of
-  integration or socket security here.
-- **Rendering and input:** investigate its native renderer and Android view
-  integration for an activity-owned Surface/SurfaceView. Translate touch,
-  mouse buttons, motion, scrolling and physical key events; investigate Android
-  input methods and text composition separately. Do not expose unauthenticated
-  TCP listeners; use a private local transport and verify its access controls.
-- **Alternatives:** evaluate a Wayland compositor or private local remote-display
-  protocol only if embedded X11 is blocked; do not silently substitute VNC.
-  X11 and GTK dependencies, performance and display lifecycle remain unverified.
-- **Device gate:** launch a single unmodified Mousepad process without a desktop
-  environment; test display recreation, rotation, touch, mouse, hardware and
-  software keyboards, termination and relaunch. No graphical execution exists yet.
+## Future responsibilities
 
-## Lifecycle and security
-
-An eventual runtime must capture stdout, stderr and exit status without blocking
-on full pipes, stop the entire process tree, handle activity and process death,
-and report errors rather than success. Measure background/foreground behavior
-on Android 15; no reliable lifecycle implementation is established yet.
-
-Desktop programs run with the app's Android privileges and can access its
-private runtime and user data. PRoot does not isolate a malicious program from
-those files or from other programs under the same UID. Request only necessary
-permissions, treat application packages as untrusted code, and do not claim a
-security sandbox. Any network or filesystem sharing requires explicit design.
+Application management should call the generic runtime contract and remain
+independent of Cortex. The OS layer owns versioned reusable rootfs data; the
+platform layer may later provide display, input, audio, network or filesystem
+integration; application data should remain distinct from OS updates. Layer
+composition, graphical environments, GPU acceleration, catalogs and launcher
+integration are later milestones and are not implemented here.
 
 ## Licensing
 
-[Termux PRoot package metadata](https://github.com/termux/termux-packages/blob/master/packages/proot/build.sh)
-identifies GPL-2.0; [Termux:X11](https://github.com/termux/termux-x11/blob/master/LICENSE)
-is GPL-3.0. Termux app and PRoot-Distro also have GPL terms; their dependencies,
-Debian packages, Xorg, GTK and Mousepad require individual review. Apache 2.0
-project code can be used in a GPLv3 combined distribution subject to GPLv3
-requirements; compatibility with GPLv2-only components depends on the actual
-linking and distribution arrangement and needs review. Before incorporation,
-pin exact source versions, preserve notices, verify all licence versions and
-exceptions, and provide corresponding source and any required build/install
-information. No such runtime components are currently incorporated.
+Cortex v1.30.12 is Apache-2.0. The packaged Cortex libraries and release
+archive have pinned provenance and hashes; the required notices are recorded
+in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md). The optional PTY
+library, which contains a Zstandard decoder under BSD terms, is not included.
+Apache Commons Compress and Commons IO are also Apache-2.0. Debian rootfs
+packages and dependencies carry their individual terms. Preserve applicable
+notices and review package licenses before redistribution.

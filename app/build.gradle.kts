@@ -4,6 +4,8 @@ plugins {
 }
 
 dependencies {
+    implementation("org.apache.commons:commons-compress:1.27.1")
+    implementation("commons-io:commons-io:2.18.0")
     testImplementation("junit:junit:4.13.2")
 }
 
@@ -45,10 +47,13 @@ android {
 
     packaging {
         jniLibs.useLegacyPackaging = true
+        jniLibs.keepDebugSymbols += "**/libcortex-*.so"
     }
 
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/linuxProbes/assets"))
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/nativeProbeJniLibs"))
+    sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/cortexRuntime"))
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/cortexRuntimeAssets"))
 }
 
 val buildLinuxProbes by tasks.registering(Exec::class) {
@@ -63,8 +68,28 @@ val buildLinuxProbes by tasks.registering(Exec::class) {
     )
 }
 
+val prepareCortexRuntime by tasks.registering(Exec::class) {
+    val outputDirectory = layout.buildDirectory.dir("generated/cortexRuntime")
+    val assetDirectory = layout.buildDirectory.dir("generated/cortexRuntimeAssets")
+    inputs.file(rootProject.file("scripts/prepare-cortex-runtime.sh"))
+    inputs.property("cortexVersion", "1.30.12")
+    inputs.property("cortexSourceCommit", "bd7a9fccb22c82e7a19a6353a58e2054e22e4777")
+    inputs.property(
+        "verifyCortexAttestation",
+        providers.environmentVariable("CORTEX_VERIFY_ATTESTATION").orElse("false")
+    )
+    outputs.dir(outputDirectory)
+    outputs.dir(assetDirectory)
+    commandLine(
+        "bash",
+        rootProject.file("scripts/prepare-cortex-runtime.sh").absolutePath,
+        outputDirectory.get().asFile.absolutePath,
+        assetDirectory.get().asFile.absolutePath
+    )
+}
+
 tasks.named("preBuild").configure {
-    dependsOn(buildLinuxProbes)
+    dependsOn(buildLinuxProbes, prepareCortexRuntime)
 }
 
 tasks.matching { it.name == "mergeDebugNativeLibs" }.configureEach {

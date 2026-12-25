@@ -3,12 +3,11 @@
 Nomad vApp aims to run desktop applications on Android without root or companion
 applications, using reusable OS and platform layers.
 
-**Status: executable feasibility probes.** The APK now contains ARM64 JNI and
-native ELF probes for API 35 execution, filesystem restrictions, executable
-mappings, and child `ptrace`, with per-test diagnostics and copy/share controls.
-The probes do not implement a Linux runtime. No Galaxy S25 results or successful
-APK build are claimed; run the installed APK's tests and share the diagnostics
-before drawing device-specific conclusions.
+**Status: Cortex v1.30.12 integration candidate.** The Android app includes
+the ARM64 standalone runtime, on-demand verified Debian 12 rootfs provisioning,
+and independent runtime/execution diagnostics alongside the existing probes.
+Target SDK remains 35. No successful Galaxy S25 execution or build is claimed;
+the static and glibc execution gates require testing the debug APK on-device.
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Technical investigation and blockers](docs/TECHNICAL-INVESTIGATION.md)
