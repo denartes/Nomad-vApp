@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Nomad vApp</string>
+    <string name="probe_disclaimer">Feasibility probes only. Results are device-specific; no mechanism is presumed to work. Native experiments are bounded and run off the UI thread.</string>
+    <string name="run_all">Run all tests</string>
+    <string name="copy_diagnostics">Copy all</string>
+    <string name="share_diagnostics">Share</string>
+    <string name="clear_diagnostics">Clear</string>
+</resources>
