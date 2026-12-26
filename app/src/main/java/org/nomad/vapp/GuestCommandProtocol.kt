@@ -129,6 +129,7 @@ internal class GuestCommandCapture(
     private val onProgress: ((String) -> Unit)? = null
 ) {
     private val maxEncodedBytes = maxOutputBytes / 3 * 4 + 8
+    private val serialFilter = SerialTextFilter()
     private val output = StringBuilder()
     private val completed = CountDownLatch(1)
     private val streamedOutput = ByteArrayOutputStream()
@@ -145,8 +146,9 @@ internal class GuestCommandCapture(
     @Synchronized
     fun accept(text: String): GuestCommandResult? {
         if (completed.count == 0L) return response
-        if (onProgress != null) return acceptStreamed(text)
-        output.append(text)
+        val normalized = serialFilter.accept(text).replace("\r", "")
+        if (onProgress != null) return acceptStreamed(normalized)
+        output.append(normalized)
         if (output.length > maxEncodedBytes * 2 + 1024) {
             failure = IllegalStateException("Guest command response exceeded its output limit.")
             completed.countDown()
@@ -156,7 +158,7 @@ internal class GuestCommandCapture(
         val stderrMarker = "NOMAD_STDERR_$token\n"
         val exitPrefix = "NOMAD_EXIT_${token}_"
         if (stdoutStart < 0) {
-            val begin = output.indexOf(beginMarker, beginSearchFrom)
+            val begin = findMarker(beginMarker, beginSearchFrom)
             if (begin < 0) {
                 beginSearchFrom = (output.length - beginMarker.length + 1).coerceAtLeast(0)
                 return null
@@ -165,7 +167,7 @@ internal class GuestCommandCapture(
             stderrSearchFrom = stdoutStart
         }
         if (stderrStart < 0) {
-            val stderr = output.indexOf(stderrMarker, stderrSearchFrom)
+            val stderr = findMarker(stderrMarker, stderrSearchFrom)
             if (stderr < 0) {
                 stderrSearchFrom = (output.length - stderrMarker.length + 1).coerceAtLeast(stdoutStart)
                 return null
@@ -173,8 +175,11 @@ internal class GuestCommandCapture(
             stderrStart = stderr + stderrMarker.length
             exitSearchFrom = stderrStart
         }
-        if (exitIndex < 0) exitIndex = output.indexOf(exitPrefix, exitSearchFrom)
-        if (exitIndex < 0) return null
+        if (exitIndex < 0) exitIndex = findMarker(exitPrefix, exitSearchFrom)
+        if (exitIndex < 0) {
+            exitSearchFrom = (output.length - exitPrefix.length + 1).coerceAtLeast(stderrStart)
+            return null
+        }
         val exitEnd = output.indexOf('\n', exitIndex + exitPrefix.length)
         if (exitEnd < 0) {
             return null
@@ -205,6 +210,14 @@ internal class GuestCommandCapture(
             completed.countDown()
             null
         }
+    }
+
+    private fun findMarker(marker: String, from: Int): Int {
+        var index = output.indexOf(marker, from)
+        while (index > 0 && output[index - 1] != '\n') {
+            index = output.indexOf(marker, index + 1)
+        }
+        return index
     }
 
     private fun acceptStreamed(text: String): GuestCommandResult? {
@@ -268,9 +281,14 @@ internal class GuestCommandCapture(
         return response
     }
 
-    fun abort(reason: String) {
+    fun isComplete(): Boolean = completed.count == 0L
+
+    @Synchronized
+    fun abort(reason: String): Boolean {
+        if (completed.count == 0L) return false
         failure = IllegalStateException(reason)
         completed.countDown()
+        return true
     }
 
     companion object {

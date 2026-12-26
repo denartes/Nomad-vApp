@@ -7,11 +7,88 @@ import java.util.Base64
 import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class GuestCommandProtocolTest {
+    private val deviceToken = "9d347afc76004a028e1962e7be680bdb"
+    private val deviceResponse =
+        "NOMAD_BEGIN_9d347afc76004a028e1962e7be680bdb\n" +
+            "TGludXggbG9jYWxob3N0IDYuMTIuMTE1LTAtdmlydCAjMS1BbHBpbmUgU01QIFBSRUVNUFRfRFlOQU1JQyAyMDI2LTExLTAxIDEwOjM0OjA2IGFhcmNoNjQgTGludXgK\n" +
+            "NOMAD_STDERR_9d347afc76004a028e1962e7be680bdb\n\n" +
+            "NOMAD_EXIT_9d347afc76004a028e1962e7be680bdb_0\n"
+
+    @Test
+    fun capturedDeviceResponseCompletesAcrossAllFragmentSizesAndCrLf() {
+        for (lineEnding in listOf("\n", "\r\n")) {
+            val response = deviceResponse.replace("\n", lineEnding)
+            for (size in 1..response.length) {
+                val capture = GuestCommandCapture(deviceToken)
+                response.chunked(size).forEach { capture.accept(it) }
+                val result = checkNotNull(capture.await(10))
+                assertEquals(
+                    "Linux localhost 6.12.115-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-11-01 10:34:06 aarch64 Linux\n",
+                    result.stdout
+                )
+                assertEquals("", result.stderr)
+                assertEquals(0, result.exitCode)
+            }
+        }
+    }
+
+    @Test
+    fun ignoresEchoAndHandlesFragmentedAnsiInProtocol() {
+        val capture = GuestCommandCapture(deviceToken)
+        val input = GuestCommandCapture.shellCommand(deviceToken, "uname -a") +
+            "echo NOMAD_BEGIN_${deviceToken} not a marker\r\n" +
+            deviceResponse.replace("NOMAD_", "NOM\u001b[31mAD_").replace("\n", "\r\n")
+        input.chunked(2).forEach { capture.accept(it) }
+        assertEquals(0, capture.await(10)?.exitCode)
+        assertTrue(capture.await(10)!!.stdout.startsWith("Linux localhost"))
+    }
+
+    @Test
+    fun completesAsSoonAsExitMarkerIsTerminated() {
+        val capture = GuestCommandCapture(deviceToken)
+        assertNull(capture.accept(deviceResponse.dropLast(1)))
+        assertEquals(0, capture.accept("\n")?.exitCode)
+        assertEquals(0, capture.await(0)?.exitCode)
+    }
+
+    @Test
+    fun handlesEmptyStreamsAndNonzeroExitInOneRead() {
+        val capture = GuestCommandCapture(deviceToken)
+        val result = capture.accept(
+            "NOMAD_BEGIN_$deviceToken\r\n\r\nNOMAD_STDERR_$deviceToken\r\n\r\n" +
+                "NOMAD_EXIT_${deviceToken}_17\r\n"
+        )
+        assertEquals("", result?.stdout)
+        assertEquals("", result?.stderr)
+        assertEquals(17, result?.exitCode)
+        assertEquals(17, capture.await(10)?.exitCode)
+    }
+
+    @Test
+    fun timeoutAndCancellationAreDistinctAndCancellationIsTerminal() {
+        val capture = GuestCommandCapture(deviceToken)
+        assertNull(capture.await(1))
+        assertTrue(capture.abort("Cancelled"))
+        assertEquals("Cancelled", assertThrows(IllegalStateException::class.java) {
+            capture.await(10)
+        }.message)
+        assertNull(capture.accept(deviceResponse))
+    }
+
+    @Test
+    fun cancellationAfterCompletionDoesNotOverrideResult() {
+        val capture = GuestCommandCapture(deviceToken)
+        capture.accept(deviceResponse)
+        assertFalse(capture.abort("Cancelled"))
+        assertEquals(0, capture.await(10)?.exitCode)
+    }
+
     @Test
     fun responseIsCapturedAcrossChunksWithSeparateStreamsAndExitCode() {
         val token = "0123456789abcdef0123456789abcdef"
@@ -66,9 +143,10 @@ class GuestCommandProtocolTest {
             progress.write(it.toByteArray())
         }
 
-        capture.accept("shell echo\nNOMAD_PROGRESS_${token}_$encoded\n")
+        val input = "shell echo\r\nNOMAD_PRO\u001b[32mGRESS_${token}_$encoded\r\n"
+        input.chunked(2).forEach { capture.accept(it) }
         assertEquals("Installing alpine-base\n", progress.toString())
-        assertEquals(17, capture.accept("NOMAD_STREAM_EXIT_${token}_17\n")?.exitCode)
+        assertEquals(17, capture.accept("NOMAD_STREAM_EXIT_${token}_17\r\n")?.exitCode)
         assertEquals("Installing alpine-base\n", capture.await(10)?.stdout)
     }
 

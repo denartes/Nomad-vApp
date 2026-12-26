@@ -52,6 +52,10 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    status reports the installed root UUID and run
    `uname -a`, `cat /etc/os-release`, `mount`, `df -h /`, and `echo
    NOMAD_VM_ALIVE` through the structured command control.
+   Verify stdout, stderr and exit status for successful and failing commands.
+   Check that console input, other commands and installation are disabled while
+   a command runs and restored afterwards. Stop the VM during a running command
+   and confirm cancellation is reported without waiting for its timeout.
 7. Run `apk update`, `apk add --no-cache curl`, and `curl --version`; confirm
    `apk info -v` lists the installed package. Shut down using the VM control,
    restart the app and VM, and execute `curl --version` again without reinstalling.

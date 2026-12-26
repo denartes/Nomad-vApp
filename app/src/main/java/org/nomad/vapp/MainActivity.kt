@@ -259,8 +259,10 @@ class MainActivity : Activity(), LocalVmListener {
                         "Guest command failed: ${it.message ?: it.javaClass.simpleName}"
                     }
                 )
+                updateVmControls()
             }
         }
+        updateVmControls()
     }
 
     private fun confirmPersistentInstall() {
@@ -337,14 +339,14 @@ class MainActivity : Activity(), LocalVmListener {
 
     private fun updateVmControls() {
         val runningVm = vmService?.isVmActive() == true
-        val controlsEnabled = !installingPersistentSystem
+        val controlsEnabled = !installingPersistentSystem && vmService?.isGuestCommandActive() != true
         vmProvisionButton.isEnabled = controlsEnabled && vmBound &&
             vmProgressView.visibility != android.view.View.VISIBLE
         vmStartButton.isEnabled = controlsEnabled && vmBound && !runningVm &&
             vmProgressView.visibility != android.view.View.VISIBLE
         vmStopButton.isEnabled = vmBound && runningVm
         vmPersistentInstallButton.isEnabled = vmService?.isGuestReady() == true &&
-            vmFiles?.rootUuid == null && !installingPersistentSystem
+            vmFiles?.rootUuid == null && controlsEnabled
         vmInputView.isEnabled = controlsEnabled && vmService?.isConsoleAvailable() == true
         vmSendButton.isEnabled = controlsEnabled && vmService?.isConsoleAvailable() == true
         vmCommandView.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
@@ -391,6 +393,10 @@ class MainActivity : Activity(), LocalVmListener {
             restartAfterPersistentInstall = false
             provisionGuest(startAfter = true)
         }
+    }
+
+    override fun onVmCommandStateChanged() {
+        updateVmControls()
     }
 
     @Deprecated("Uses the platform document picker callback.")

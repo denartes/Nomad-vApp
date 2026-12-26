@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit
 interface LocalVmListener {
     fun onVmState(state: String)
     fun onVmOutput(text: String)
+    fun onVmCommandStateChanged()
 }
 
 class LocalVmService : Service() {
@@ -163,10 +164,13 @@ class LocalVmService : Service() {
                 check(consoleInput != null) { "Guest serial console is not connected." }
                 commandCapture = capture
             }
+            notifyCommandStateChanged()
             Thread({
                 val result = try {
                     if (streamOutput) beginCommandProgressLog(resultLogName)
-                    sendConsoleInput(request)
+                    synchronized(lock) {
+                        if (!capture.isComplete() && !stopping) sendConsoleInput(request)
+                    }
                     val response = capture.await(timeoutMs)
                         ?: error("Guest command timed out after ${timeoutMs / 1000} seconds.")
                     if (recordResult) {
@@ -195,6 +199,7 @@ class LocalVmService : Service() {
                     synchronized(lock) {
                         if (commandCapture === capture) commandCapture = null
                     }
+                    notifyCommandStateChanged()
                 }
                 onComplete(result)
             }, "nomad-guest-command").start()
@@ -202,6 +207,7 @@ class LocalVmService : Service() {
             synchronized(lock) {
                 if (commandCapture === capture) commandCapture = null
             }
+            notifyCommandStateChanged()
             onComplete(Result.failure(failure))
         }
     }
@@ -353,14 +359,21 @@ class LocalVmService : Service() {
 
     fun isVmActive(): Boolean = synchronized(lock) { starting || process != null }
     fun isConsoleAvailable(): Boolean = synchronized(lock) { consoleInput != null && !stopping }
+    fun isGuestCommandActive(): Boolean = synchronized(lock) { commandCapture != null }
     fun isGuestReady(): Boolean =
         synchronized(lock) { bootTracker?.isGuestHealthy() == true && !stopping }
 
     fun cancelActiveGuestCommand(reason: String): Boolean {
-        val capture = synchronized(lock) { commandCapture } ?: return false
-        capture.abort(reason)
-        sendConsoleInput("\u0003")
-        return true
+        synchronized(lock) {
+            val capture = commandCapture ?: return false
+            if (!capture.abort(reason)) return false
+            sendConsoleInput("\u0003")
+            return true
+        }
+    }
+
+    private fun notifyCommandStateChanged() {
+        mainHandler.post { listeners.forEach { it.onVmCommandStateChanged() } }
     }
 
     fun sendConsoleInput(text: String) {
@@ -378,6 +391,7 @@ class LocalVmService : Service() {
     fun stopVm() {
         val active = synchronized(lock) {
             bootTracker?.stop()
+            commandCapture?.abort("Guest command cancelled because the VM is stopping.")
             if (process == null) {
                 if (starting) {
                     stopping = true
