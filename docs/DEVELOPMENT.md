@@ -6,6 +6,22 @@ download the `nomad-vapp-debug` artifact from the workflow run. Signed APK
 filenames include the short source commit SHA. Build logs and reports are
 uploaded separately, including on failure where available.
 
+The workflow's `gradle/actions/setup-gradle` step restores the Gradle User
+Home cache when a compatible cache is available. Check that step's cache
+messages and job summary, and the following **Report Gradle dependency cache**
+step, to distinguish a restore from a cold cache. A cache hit or existing
+files does not guarantee that all dependencies are available offline. Pull
+requests normally read but do not write the default-branch cache. Retries reuse
+the same Gradle User Home without refreshing dependencies; repository/network
+failures are retried up to four times with bounded exponential backoff and
+jitter. Non-transient failures exit immediately with Gradle's status.
+
+The retry regression tests run in CI and can be run locally with:
+
+```sh
+bash scripts/test-gradle-ci.sh
+```
+
 ## Persistent APK signing
 
 All CI APKs use one PKCS#12 signing identity. Never replace an existing signing

@@ -28,6 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test Gradle retry handling
+        shell: bash
+        run: bash scripts/test-gradle-ci.sh
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -35,6 +39,17 @@ jobs:
 
       - name: Cache Gradle dependencies
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Report Gradle dependency cache
+        shell: bash
+        run: |
+          cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+          if [[ -d "$cache" ]] && [[ -n "$(find "$cache" -type f -print -quit)" ]]; then
+            echo "Gradle dependency files are present in $cache."
+          else
+            echo "No cached Gradle dependency files found; a cold cache may require downloads."
+          fi
+          echo "See the setup-gradle step and job summary for cache restoration details."
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
@@ -97,41 +112,7 @@ jobs:
 
       - name: Build and run tests
         shell: bash
-        run: |
-          set -uo pipefail
-          max_attempts=4
-          for attempt in $(seq 1 "$max_attempts"); do
-            attempt_log="$RUNNER_TEMP/gradle-attempt-$attempt.log"
-            : > "$attempt_log"
-            echo "Gradle build attempt $attempt/$max_attempts"
-            build_tasks=(lintDebug testDebugUnitTest)
-            if [[ -n "$NOMAD_SIGNING_KEYSTORE_BASE64" &&
-                  -n "$NOMAD_SIGNING_STORE_PASSWORD" &&
-                  -n "$NOMAD_SIGNING_KEY_ALIAS" &&
-                  -n "$NOMAD_SIGNING_KEY_PASSWORD" ]]; then
-              build_tasks+=(assembleDebug)
-            fi
-            ./gradlew --no-daemon --stacktrace --console plain \
-              "${build_tasks[@]}" 2>&1 |
-              tee "$attempt_log" | tee -a build-diagnostics.log
-            gradle_status=${PIPESTATUS[0]}
-            if [ "$gradle_status" -eq 0 ]; then
-              exit 0
-            fi
-            if ! grep -Eiq \
-              'HTTP (429|5[0-9][0-9])|status code (429|5[0-9][0-9])|Too Many Requests|Read timed out|Connection reset|UnknownHostException|Temporary failure in name resolution|Could not resolve host|connect timed out|Connection timed out|Remote host terminated the handshake|Could not GET.*(429|5[0-9][0-9])' \
-              "$attempt_log"; then
-              echo "Gradle failed with status $gradle_status; failure is not a recognized transient repository/network error."
-              exit "$gradle_status"
-            fi
-            if [ "$attempt" -eq "$max_attempts" ]; then
-              echo "Gradle dependency resolution still fails after $max_attempts attempts."
-              exit "$gradle_status"
-            fi
-            delay=$((10 * (2 ** (attempt - 1))))
-            echo "Transient repository/network failure detected; retrying in ${delay}s."
-            sleep "$delay"
-          done
+        run: bash scripts/gradle-ci.sh
 
       - name: Verify packaged QEMU-Henge executable
         if: env.NOMAD_SIGNING_KEYSTORE_BASE64 != '' && env.NOMAD_SIGNING_STORE_PASSWORD != '' && env.NOMAD_SIGNING_KEY_ALIAS != '' && env.NOMAD_SIGNING_KEY_PASSWORD != ''
