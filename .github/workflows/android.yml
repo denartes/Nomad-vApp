@@ -119,6 +119,10 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            echo "Android build-tools 35.0.0 apksigner is missing or not executable." >&2
+            exit 1
+          fi
           apks=(app/build/outputs/apk/debug/*.apk)
           test "${#apks[@]}" -gt 0
           short_sha="${GITHUB_SHA:0:7}"
@@ -127,7 +131,7 @@ jobs:
             unzip -Z1 "$apk" > "$RUNNER_TEMP/nomad-apk-contents.txt"
             grep -Fx 'lib/arm64-v8a/libqemu-system-aarch64.so' "$RUNNER_TEMP/nomad-apk-contents.txt"
             actual_fingerprint="$(
-              apksigner verify --print-certs "$apk" |
+              "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
                 sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
             )"
             test "${actual_fingerprint,,}" = "${expected_fingerprint,,}"
