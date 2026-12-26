@@ -6,10 +6,10 @@ set -euo pipefail
 
 max_attempts=4
 build_tasks=(lintDebug testDebugUnitTest)
-if [[ -n "${NOMAD_SIGNING_KEYSTORE_BASE64:-}" &&
-      -n "${NOMAD_SIGNING_STORE_PASSWORD:-}" &&
-      -n "${NOMAD_SIGNING_KEY_ALIAS:-}" &&
-      -n "${NOMAD_SIGNING_KEY_PASSWORD:-}" ]]; then
+if [[ -n "${NOMAD_DEBUG_KEYSTORE_BASE64:-}" &&
+      -n "${NOMAD_DEBUG_STORE_PASSWORD:-}" &&
+      -n "${NOMAD_DEBUG_KEY_ALIAS:-}" &&
+      -n "${NOMAD_DEBUG_KEY_PASSWORD:-}" ]]; then
   build_tasks+=(assembleDebug)
 fi
 

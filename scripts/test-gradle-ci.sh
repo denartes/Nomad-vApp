@@ -47,8 +47,8 @@ run_case() {
   local status=0
   (
     cd "$temp"
-    env -u NOMAD_SIGNING_KEYSTORE_BASE64 -u NOMAD_SIGNING_STORE_PASSWORD \
-      -u NOMAD_SIGNING_KEY_ALIAS -u NOMAD_SIGNING_KEY_PASSWORD \
+    env -u NOMAD_DEBUG_KEYSTORE_BASE64 -u NOMAD_DEBUG_STORE_PASSWORD \
+      -u NOMAD_DEBUG_KEY_ALIAS -u NOMAD_DEBUG_KEY_PASSWORD \
       PATH="$temp/bin:$PATH" RUNNER_TEMP="$temp" SCENARIO="$scenario" \
       bash -e -o pipefail "$script"
   ) > "$temp/output" 2>&1 || status=$?
@@ -82,9 +82,9 @@ run_case success 0 1
 
 (
   cd "$temp"
-  env -u NOMAD_SIGNING_STORE_PASSWORD -u NOMAD_SIGNING_KEY_ALIAS \
-    -u NOMAD_SIGNING_KEY_PASSWORD PATH="$temp/bin:$PATH" RUNNER_TEMP="$temp" \
-    SCENARIO=success NOMAD_SIGNING_KEYSTORE_BASE64=test \
+  env -u NOMAD_DEBUG_STORE_PASSWORD -u NOMAD_DEBUG_KEY_ALIAS \
+    -u NOMAD_DEBUG_KEY_PASSWORD PATH="$temp/bin:$PATH" RUNNER_TEMP="$temp" \
+    SCENARIO=success NOMAD_DEBUG_KEYSTORE_BASE64=test \
     bash -e -o pipefail "$script"
 ) > "$temp/output" 2>&1
 if grep -q 'assembleDebug' "$temp/arguments"; then
@@ -95,8 +95,8 @@ fi
 (
   cd "$temp"
   PATH="$temp/bin:$PATH" RUNNER_TEMP="$temp" SCENARIO=success \
-    NOMAD_SIGNING_KEYSTORE_BASE64=test NOMAD_SIGNING_STORE_PASSWORD=test \
-    NOMAD_SIGNING_KEY_ALIAS=test NOMAD_SIGNING_KEY_PASSWORD=test \
+    NOMAD_DEBUG_KEYSTORE_BASE64=test NOMAD_DEBUG_STORE_PASSWORD=test \
+    NOMAD_DEBUG_KEY_ALIAS=test NOMAD_DEBUG_KEY_PASSWORD=test \
     bash -e -o pipefail "$script"
 ) > "$temp/output" 2>&1
 grep -q 'lintDebug testDebugUnitTest assembleDebug' "$temp/arguments"

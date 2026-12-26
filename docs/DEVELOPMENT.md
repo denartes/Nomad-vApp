@@ -22,10 +22,14 @@ The retry regression tests run in CI and can be run locally with:
 bash scripts/test-gradle-ci.sh
 ```
 
-## Persistent APK signing
+## Persistent debug APK signing
 
-All CI APKs use one PKCS#12 signing identity. Never replace an existing signing
-key: Android only accepts updates signed with the same identity.
+CI applies the persistent PKCS#12 identity to **debug APKs only**. Never replace
+the debug key: Android only accepts updates signed with the same identity.
+`NOMAD_RELEASE_*` is reserved for a separate future production configuration;
+no release signing secrets or production signing requirements are configured.
+Release builds do not inherit the debug signing config and are not signed with
+the persistent debug key.
 
 ### One-time setup from an Android phone
 
@@ -42,7 +46,7 @@ key: Android only accepts updates signed with the same identity.
 
    ```sh
    umask 077
-   keytool -genkeypair -v -keystore "$HOME/nomad-signing.p12" \
+   keytool -genkeypair -v -keystore "$HOME/nomad-debug-signing.p12" \
      -storetype PKCS12 -alias nomad-vapp -keyalg RSA -keysize 3072 \
      -validity 10000
    ```
@@ -59,9 +63,9 @@ key: Android only accepts updates signed with the same identity.
    ```sh
    export GPG_TTY="$(tty)"
    gpg --symmetric --cipher-algo AES256 \
-     --output "$HOME/nomad-signing.p12.gpg" "$HOME/nomad-signing.p12"
-   gpg --decrypt "$HOME/nomad-signing.p12.gpg" | cmp - "$HOME/nomad-signing.p12"
-   termux-share -a send "$HOME/nomad-signing.p12.gpg"
+     --output "$HOME/nomad-debug-signing.p12.gpg" "$HOME/nomad-debug-signing.p12"
+   gpg --decrypt "$HOME/nomad-debug-signing.p12.gpg" | cmp - "$HOME/nomad-debug-signing.p12"
+   termux-share -a send "$HOME/nomad-debug-signing.p12.gpg"
    ```
 
    `cmp` prints nothing on a match. Share the encrypted backup to a storage
@@ -79,18 +83,18 @@ key: Android only accepts updates signed with the same identity.
 
    | Secret name | Value |
    | --- | --- |
-   | `NOMAD_SIGNING_KEYSTORE_BASE64` | The single-line base64 keystore value from the command below |
-   | `NOMAD_SIGNING_STORE_PASSWORD` | The keystore password |
-   | `NOMAD_SIGNING_KEY_ALIAS` | `nomad-vapp` |
-   | `NOMAD_SIGNING_KEY_PASSWORD` | The same keystore password |
+   | `NOMAD_DEBUG_KEYSTORE_BASE64` | The single-line base64 keystore value from the command below |
+   | `NOMAD_DEBUG_STORE_PASSWORD` | The keystore password |
+   | `NOMAD_DEBUG_KEY_ALIAS` | `nomad-vapp` |
+   | `NOMAD_DEBUG_KEY_PASSWORD` | The same keystore password |
 
    To copy the encoded keystore without displaying it in the terminal, run:
 
    ```sh
-   base64 -w 0 "$HOME/nomad-signing.p12" | termux-clipboard-set
+   base64 -w 0 "$HOME/nomad-debug-signing.p12" | termux-clipboard-set
    ```
 
-   Paste it into the `NOMAD_SIGNING_KEYSTORE_BASE64` value field and save.
+   Paste it into the `NOMAD_DEBUG_KEYSTORE_BASE64` value field and save.
    Return to Termux and clear the clipboard immediately:
 
    ```sh
@@ -102,21 +106,24 @@ key: Android only accepts updates signed with the same identity.
    Add and save the other three values separately. GitHub shows secret names
    after saving, but does not show their values again.
 
-5. On the repository **Actions** tab, run the **Android** workflow on a trusted
+5. In GitHub repository settings, remove the old `NOMAD_SIGNING_*` repository
+   secrets after adding and verifying the new `NOMAD_DEBUG_*` secrets. Then on
+   the repository **Actions** tab, run the **Android** workflow on a trusted
    branch containing this change. Check that **Build and run tests**, **Verify
    packaged QEMU-Henge executable**, and **Upload debug APK** succeed. Download
-   `nomad-vapp-debug` and verify that the build-information fingerprint remains
+   `nomad-vapp-debug` and verify that the debug certificate fingerprint remains
    identical in subsequent runs. Forked pull requests do not receive repository
-   secrets; their workflows run lint and unit tests without producing an APK.
+   secrets; their workflows run lint and unit tests without producing a debug
+   APK.
 
 Do not commit the keystore or put its contents/passwords in workflow files.
-Never regenerate the key for later builds. APK packaging fails locally when
-the secrets are not provided, and CI runs lint/unit tests but skips APK
-packaging when secrets are unavailable (for example, on forked pull requests).
-This prevents an unsigned or differently signed APK from being mistaken for an
-update. The workflow checks the APK's certificate fingerprint against the
-configured key. It retains application ID `org.nomad.vapp`; the Actions run
-number is used as the monotonically increasing version code.
+Never regenerate the debug key for later builds. Debug APK packaging fails
+locally when any `NOMAD_DEBUG_*` value is missing, and CI runs lint/unit tests
+but skips debug APK packaging when secrets are unavailable. This prevents an
+unsigned or differently signed APK from being mistaken for an update. The
+workflow checks the debug APK certificate fingerprint against the configured
+debug key. It retains application ID `org.nomad.vapp`; the Actions run number
+remains the monotonically increasing version code.
 
 Android rejects an update signed by a different key. A previously installed APK
 signed by an ephemeral GitHub-hosted debug key cannot be upgraded in place by
@@ -160,11 +167,13 @@ With the same SDK and JDK available, the CI command is:
 ./gradlew --no-daemon --stacktrace --console plain lintDebug testDebugUnitTest
 ```
 
-To package an APK locally, set `NOMAD_SIGNING_KEYSTORE` to the protected
-PKCS#12 file path and set `NOMAD_SIGNING_STORE_PASSWORD`,
-`NOMAD_SIGNING_KEY_ALIAS`, and `NOMAD_SIGNING_KEY_PASSWORD` in the environment
-before adding `assembleDebug` to that command. APK packaging intentionally
-fails when any signing value is missing.
+To package a debug APK locally, set `NOMAD_DEBUG_KEYSTORE` to the protected
+PKCS#12 file path and set `NOMAD_DEBUG_STORE_PASSWORD`,
+`NOMAD_DEBUG_KEY_ALIAS`, and `NOMAD_DEBUG_KEY_PASSWORD` in the environment
+before adding `assembleDebug` to that command. Debug APK packaging intentionally
+fails when any debug signing value is missing. Release builds never use these
+debug credentials; future production release signing will use a separate
+`NOMAD_RELEASE_*` configuration.
 
 The debug APK is expected at `app/build/outputs/apk/debug/`, and the matching
 native source archive is under `app/build/generated/qemuHenge/`. Building requires

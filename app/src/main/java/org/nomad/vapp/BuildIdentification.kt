@@ -19,7 +19,9 @@ internal object BuildIdentification {
         appendLine("Git commit SHA: ${BuildConfig.GIT_COMMIT_SHA}")
         appendLine("GitHub Actions run ID: ${BuildConfig.GITHUB_ACTIONS_RUN_ID}")
         appendLine("Build timestamp: ${BuildConfig.BUILD_TIMESTAMP}")
-        appendLine("Signing certificate SHA-256: ${BuildConfig.SIGNING_CERT_SHA256}")
+        appendLine(
+            "Debug signing certificate SHA-256: ${BuildConfig.NOMAD_DEBUG_SIGNING_CERT_SHA256}"
+        )
         appendLine("Recovery script SHA-256: $recoveryScriptSha256")
         append("Installation script SHA-256: $installationScriptSha256")
     }

@@ -16,7 +16,7 @@ class BuildIdentificationTest {
         assertTrue(summary.contains("Git commit SHA:"))
         assertTrue(summary.contains("GitHub Actions run ID:"))
         assertTrue(summary.contains("Build timestamp:"))
-        assertTrue(summary.contains("Signing certificate SHA-256:"))
+        assertTrue(summary.contains("Debug signing certificate SHA-256:"))
         assertTrue(
             summary.contains(
                 "Recovery script SHA-256: " +

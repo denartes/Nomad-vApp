@@ -19,10 +19,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      NOMAD_SIGNING_KEYSTORE_BASE64: ${{ secrets.NOMAD_SIGNING_KEYSTORE_BASE64 }}
-      NOMAD_SIGNING_STORE_PASSWORD: ${{ secrets.NOMAD_SIGNING_STORE_PASSWORD }}
-      NOMAD_SIGNING_KEY_ALIAS: ${{ secrets.NOMAD_SIGNING_KEY_ALIAS }}
-      NOMAD_SIGNING_KEY_PASSWORD: ${{ secrets.NOMAD_SIGNING_KEY_PASSWORD }}
+      NOMAD_DEBUG_KEYSTORE_BASE64: ${{ secrets.NOMAD_DEBUG_KEYSTORE_BASE64 }}
+      NOMAD_DEBUG_STORE_PASSWORD: ${{ secrets.NOMAD_DEBUG_STORE_PASSWORD }}
+      NOMAD_DEBUG_KEY_ALIAS: ${{ secrets.NOMAD_DEBUG_KEY_ALIAS }}
+      NOMAD_DEBUG_KEY_PASSWORD: ${{ secrets.NOMAD_DEBUG_KEY_PASSWORD }}
       NOMAD_VERSION_CODE: ${{ github.run_number }}
 
     steps:
@@ -85,44 +85,44 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Configure persistent APK signing identity
+      - name: Configure persistent debug APK signing identity
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$NOMAD_SIGNING_KEYSTORE_BASE64" ||
-                -z "$NOMAD_SIGNING_STORE_PASSWORD" ||
-                -z "$NOMAD_SIGNING_KEY_ALIAS" ||
-                -z "$NOMAD_SIGNING_KEY_PASSWORD" ]]; then
-            echo "Persistent signing secrets are unavailable; tests will run but no APK will be packaged."
+          if [[ -z "$NOMAD_DEBUG_KEYSTORE_BASE64" ||
+                -z "$NOMAD_DEBUG_STORE_PASSWORD" ||
+                -z "$NOMAD_DEBUG_KEY_ALIAS" ||
+                -z "$NOMAD_DEBUG_KEY_PASSWORD" ]]; then
+            echo "Persistent debug signing secrets are unavailable; tests will run but no debug APK will be packaged."
             exit 0
           fi
-          keystore="$RUNNER_TEMP/nomad-signing.p12"
-          printf '%s' "$NOMAD_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          keystore="$RUNNER_TEMP/nomad-debug-signing.p12"
+          printf '%s' "$NOMAD_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           chmod 600 "$keystore"
-          echo "NOMAD_SIGNING_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          echo "NOMAD_DEBUG_KEYSTORE=$keystore" >> "$GITHUB_ENV"
           echo "NOMAD_BUILD_TIMESTAMP=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
           fingerprint="$(
             keytool -list -v -keystore "$keystore" \
-              -storetype PKCS12 -storepass "$NOMAD_SIGNING_STORE_PASSWORD" \
-              -alias "$NOMAD_SIGNING_KEY_ALIAS" |
+              -storetype PKCS12 -storepass "$NOMAD_DEBUG_STORE_PASSWORD" \
+              -alias "$NOMAD_DEBUG_KEY_ALIAS" |
               awk -F ': ' '/SHA256:/{print $2; exit}'
           )"
           test -n "$fingerprint"
-          echo "NOMAD_SIGNING_CERT_SHA256=$fingerprint" >> "$GITHUB_ENV"
+          echo "NOMAD_DEBUG_SIGNING_CERT_SHA256=$fingerprint" >> "$GITHUB_ENV"
 
       - name: Build and run tests
         shell: bash
         run: bash scripts/gradle-ci.sh
 
       - name: Verify packaged QEMU-Henge executable
-        if: env.NOMAD_SIGNING_KEYSTORE_BASE64 != '' && env.NOMAD_SIGNING_STORE_PASSWORD != '' && env.NOMAD_SIGNING_KEY_ALIAS != '' && env.NOMAD_SIGNING_KEY_PASSWORD != ''
+        if: env.NOMAD_DEBUG_KEYSTORE_BASE64 != '' && env.NOMAD_DEBUG_STORE_PASSWORD != '' && env.NOMAD_DEBUG_KEY_ALIAS != '' && env.NOMAD_DEBUG_KEY_PASSWORD != ''
         shell: bash
         run: |
           shopt -s nullglob
           apks=(app/build/outputs/apk/debug/*.apk)
           test "${#apks[@]}" -gt 0
           short_sha="${GITHUB_SHA:0:7}"
-          expected_fingerprint="${NOMAD_SIGNING_CERT_SHA256//:/}"
+          expected_fingerprint="${NOMAD_DEBUG_SIGNING_CERT_SHA256//:/}"
           for apk in "${apks[@]}"; do
             unzip -Z1 "$apk" > "$RUNNER_TEMP/nomad-apk-contents.txt"
             grep -Fx 'lib/arm64-v8a/libqemu-system-aarch64.so' "$RUNNER_TEMP/nomad-apk-contents.txt"
@@ -135,7 +135,7 @@ jobs:
           done
 
       - name: Upload debug APK
-        if: success() && env.NOMAD_SIGNING_KEYSTORE_BASE64 != '' && env.NOMAD_SIGNING_STORE_PASSWORD != '' && env.NOMAD_SIGNING_KEY_ALIAS != '' && env.NOMAD_SIGNING_KEY_PASSWORD != ''
+        if: success() && env.NOMAD_DEBUG_KEYSTORE_BASE64 != '' && env.NOMAD_DEBUG_STORE_PASSWORD != '' && env.NOMAD_DEBUG_KEY_ALIAS != '' && env.NOMAD_DEBUG_KEY_PASSWORD != ''
         uses: actions/upload-artifact@v4
         with:
           name: nomad-vapp-debug
