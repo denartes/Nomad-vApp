@@ -27,6 +27,16 @@ internal data class GuestCommandTransport(
 )
 
 internal object AlpineInstallCommands {
+    val blkidFieldParser = """
+        nomad_blkid_field() {
+            case "${'$'}1" in TYPE|UUID|LABEL) ;;
+                *) return 2;;
+            esac
+            printf '%s\n' "${'$'}2" |
+                sed -n "s/.*${'$'}1=\"\\([^\"]*\\)\".*/\\1/p"
+        }
+    """.trimIndent()
+
     val installSystem = """
         set -e
         cat > /etc/apk/repositories <<'NOMAD_REPOSITORIES'
@@ -49,16 +59,30 @@ internal object AlpineInstallCommands {
 
     val mountInstalledBoot = """
         set -e
+        $blkidFieldParser
         modprobe ext4
         mkdir -p /mnt/nomad
         umount /mnt/nomad/boot 2>/dev/null || true
         umount /mnt/nomad 2>/dev/null || true
+        if ! command -v blkid >/dev/null 2>&1; then
+            echo 'Filesystem probe utility blkid is missing; preserving guest disk.' >&2
+            exit 1
+        fi
         rootdev=
         guest_partitions=0
         for part in /dev/vda[0-9]*; do
             [ -b "${'$'}part" ] || continue
             guest_partitions=${'$'}((guest_partitions + 1))
-            [ "${'$'}(blkid -s TYPE -o value "${'$'}part" 2>/dev/null)" = ext4 ] || continue
+            if ! blkid_output=${'$'}(blkid "${'$'}part" 2>/dev/null); then
+                echo "Filesystem probe failed for ${'$'}part; preserving guest disk." >&2
+                exit 1
+            fi
+            filesystem_type=${'$'}(nomad_blkid_field TYPE "${'$'}blkid_output")
+            if [ -z "${'$'}filesystem_type" ]; then
+                echo "Filesystem type is unsupported or missing for ${'$'}part; preserving guest disk." >&2
+                exit 1
+            fi
+            [ "${'$'}filesystem_type" = ext4 ] || continue
             if mount -t ext4 -o ro,noload "${'$'}part" /mnt/nomad 2>/dev/null &&
                 [ -f /mnt/nomad/etc/alpine-release ]; then
                 rootdev=${'$'}part
@@ -76,9 +100,25 @@ internal object AlpineInstallCommands {
         fi
         boot_spec=${'$'}(awk '${'$'}2 == "/boot" { print ${'$'}1; exit }' /mnt/nomad/etc/fstab)
         if [ -n "${'$'}boot_spec" ]; then
+            bootdev=
             case "${'$'}boot_spec" in
-                UUID=*) bootdev=${'$'}(blkid -U "${'$'}{boot_spec#UUID=}");;
-                LABEL=*) bootdev=${'$'}(blkid -L "${'$'}{boot_spec#LABEL=}");;
+                UUID=*|LABEL=*)
+                    boot_key=${'$'}{boot_spec%%=*}
+                    boot_value=${'$'}{boot_spec#*=}
+                    for candidate in /dev/vda[0-9]*; do
+                        [ -b "${'$'}candidate" ] || continue
+                        if ! candidate_info=${'$'}(blkid "${'$'}candidate" 2>/dev/null); then
+                            echo "Filesystem probe failed for ${'$'}candidate; preserving guest disk." >&2
+                            exit 1
+                        fi
+                        candidate_value=${'$'}(nomad_blkid_field "${'$'}boot_key" "${'$'}candidate_info")
+                        [ -n "${'$'}candidate_value" ] || continue
+                        if [ "${'$'}candidate_value" = "${'$'}boot_value" ]; then
+                            bootdev=${'$'}candidate
+                            break
+                        fi
+                    done
+                    ;;
                 *) bootdev=${'$'}boot_spec;;
             esac
             [ -b "${'$'}bootdev" ] || { echo 'Installed /boot partition was not found' >&2; exit 1; }
@@ -87,8 +127,15 @@ internal object AlpineInstallCommands {
         else
             bootdev=${'$'}rootdev
         fi
-        root_uuid=${'$'}(blkid -s UUID -o value "${'$'}rootdev")
-        [ -n "${'$'}root_uuid" ] || { echo 'Installed root filesystem has no UUID' >&2; exit 1; }
+        root_info=${'$'}(blkid "${'$'}rootdev") || {
+            echo 'Installed root filesystem probe failed; preserving guest disk.' >&2
+            exit 1
+        }
+        root_uuid=${'$'}(nomad_blkid_field UUID "${'$'}root_info")
+        [ -n "${'$'}root_uuid" ] || {
+            echo 'Installed root UUID is missing or unsupported; preserving guest disk.' >&2
+            exit 1
+        }
         test -s /mnt/nomad/boot/vmlinuz-virt
         test -s /mnt/nomad/boot/initramfs-virt
         echo 'INSTALLATION_FOUND=1'
@@ -97,7 +144,13 @@ internal object AlpineInstallCommands {
         printf 'KERNEL_SHA256=%s\n' "${'$'}(sha256sum /mnt/nomad/boot/vmlinuz-virt | cut -d ' ' -f 1)"
         printf 'INITRAMFS_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/initramfs-virt | tr -d ' ')"
         printf 'INITRAMFS_SHA256=%s\n' "${'$'}(sha256sum /mnt/nomad/boot/initramfs-virt | cut -d ' ' -f 1)"
-        printf 'BOOT_UUID=%s\n' "${'$'}(blkid -s UUID -o value "${'$'}bootdev")"
+        boot_info=${'$'}(blkid "${'$'}bootdev") || {
+            echo 'Installed boot filesystem probe failed; preserving guest disk.' >&2
+            exit 1
+        }
+        boot_uuid=${'$'}(nomad_blkid_field UUID "${'$'}boot_info")
+        [ -n "${'$'}boot_uuid" ] || { echo 'Installed boot filesystem has no UUID' >&2; exit 1; }
+        printf 'BOOT_UUID=%s\n' "${'$'}boot_uuid"
     """.trimIndent()
 
     val networkDiagnostics = """

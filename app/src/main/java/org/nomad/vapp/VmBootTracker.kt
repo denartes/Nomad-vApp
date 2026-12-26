@@ -48,29 +48,34 @@ internal class VmBootTracker(
             "if [ -n \"\$__nomad_pid1\" ] && " +
                 "{ [ \"\$__nomad_pid1\" = \"\$__nomad_init\" ] || " +
                 "{ [ -x /sbin/openrc-init ] && [ \"\$__nomad_pid1\" = \"\$__nomad_openrc\" ]; }; }; " +
-                "then echo \"Health check PASS: PID 1 executable (\$__nomad_pid1)\"; " +
-                "else echo \"Health check FAIL: PID 1 executable (\${__nomad_pid1:-unknown}, init=\${__nomad_init:-unknown})\"; __nomad_ok=0; fi",
+                "then echo \"PASS: PID 1 executable (\$__nomad_pid1)\"; " +
+                "else echo \"FAIL: PID 1 executable (\${__nomad_pid1:-unknown}, init=\${__nomad_init:-unknown})\"; __nomad_ok=0; fi",
             "case \"\$(cat /proc/1/comm 2>/dev/null)\" in init|openrc-init) " +
-                "echo 'Health check PASS: PID 1 name';; *) " +
-                "echo 'Health check FAIL: PID 1 name'; __nomad_ok=0;; esac",
+                "echo 'PASS: PID 1 name';; *) " +
+                "echo 'FAIL: PID 1 name'; __nomad_ok=0;; esac",
             "__nomad_test pid1-root test -r /proc/1/root/etc/alpine-release",
             "for __nomad_utility in apk ip mount readlink grep blkid; do " +
-                "__nomad_test \"utility \$__nomad_utility\" command -v \"\$__nomad_utility\"; done",
-            "if [ \"\$__nomad_ok\" = 1 ]; then printf '\\n%s%s\\n' 'NOMAD_VM_READY_' '$nonce'; " +
-                "else printf '\\n%s%s\\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'; fi"
+                "__nomad_test \"utility \$__nomad_utility\" command -v \"\$__nomad_utility\"; done"
         ).apply {
             if (expectedRootUuid != null) {
                 add(
-                    "__nomad_root_device=\$(awk '\$2 == \"/\" { print \$1; exit }' /proc/mounts); " +
-                        "__nomad_root_type=\$(awk '\$2 == \"/\" { print \$3; exit }' /proc/mounts); " +
-                        "if grep -Fq 'root=UUID=$expectedRootUuid' /proc/cmdline && " +
-                        "[ \"\$__nomad_root_type\" = ext4 ] && " +
-                        "[ \"\${'$'}{__nomad_root_device#/dev/vda}\" != \"\$__nomad_root_device\" ] && " +
-                        "[ \"\$(blkid -s UUID -o value \"\$__nomad_root_device\")\" = '$expectedRootUuid' ]; then " +
-                        "echo 'Health check PASS: persistent ext4 root'; " +
-                        "else echo 'Health check FAIL: persistent ext4 root'; __nomad_ok=0; fi"
+                    "__nomad_dev=\$(awk '\$2==\"/\"{print \$1;exit}' /proc/mounts); " +
+                        "if __nomad_info=\$(blkid \"\$__nomad_dev\" 2>/dev/null); then " +
+                        "__nomad_uuid=\$(printf '%s\\n' \"\$__nomad_info\"|sed -n 's/.*UUID=\"\\([^\"]*\\)\".*/\\1/p'); " +
+                        "__nomad_type=\$(printf '%s\\n' \"\$__nomad_info\"|sed -n 's/.*TYPE=\"\\([^\"]*\\)\".*/\\1/p'); " +
+                        "case \"\$__nomad_dev:\$__nomad_type:\$__nomad_uuid\" in " +
+                        "/dev/vda*:ext4:$expectedRootUuid) " +
+                        "echo 'PASS: persistent ext4 root';; " +
+                        "*::*|*::*) echo 'FAIL: missing/unsupported root UUID or TYPE'; __nomad_ok=0;; " +
+                        "/dev/vda*:ext4:*) echo 'FAIL: root UUID mismatch'; __nomad_ok=0;; " +
+                        "*) echo 'FAIL: root TYPE unsupported'; __nomad_ok=0;; esac; " +
+                        "else echo 'FAIL: root blkid failed'; __nomad_ok=0; fi"
                 )
             }
+            add(
+                "if [ \"\$__nomad_ok\" = 1 ]; then printf '\\n%s%s\\n' 'NOMAD_VM_READY_' '$nonce'; " +
+                    "else printf '\\n%s%s\\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'; fi"
+            )
         }.joinToString("; ", postfix = "\n")
 
     @Synchronized

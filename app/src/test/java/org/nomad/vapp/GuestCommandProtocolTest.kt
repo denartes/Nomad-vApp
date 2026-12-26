@@ -291,12 +291,30 @@ class GuestCommandProtocolTest {
         assertTrue(tracker.probeCommand.contains("/proc/1/exe"))
         assertTrue(tracker.probeCommand.contains("/proc/1/root/etc/alpine-release"))
         assertTrue(tracker.probeCommand.contains("in apk ip mount readlink grep blkid"))
+        val persistentProbe = VmBootTracker(
+            "test",
+            "00299830-11af-4280-b8d9-14f48d004dbe"
+        ).probeCommand
+        assertTrue(persistentProbe.contains("blkid \"\$__nomad_dev\""))
+        assertTrue(persistentProbe.contains("sed -n"))
+        assertFalse(persistentProbe.contains("blkid -s"))
+        assertFalse(persistentProbe.contains("blkid -o"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("DNS exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("Raw TCP exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("Repository TCP exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("HTTPS exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.length <= 2048)
-        assertTrue(AlpineInstallCommands.mountInstalledBoot.length <= 2048)
+        val recoveryTransfer = GuestCommandCapture.transport(
+            "0123456789abcdef0123456789abcdef",
+            AlpineInstallCommands.mountInstalledBoot
+        )
+        assertTrue(recoveryTransfer.uploadPath != null)
+        assertTrue(
+            (recoveryTransfer.uploadRequests + listOfNotNull(recoveryTransfer.verifyRequest) +
+                recoveryTransfer.executeRequest).all {
+                it.toByteArray(Charsets.UTF_8).size <= 1024
+            }
+        )
     }
 
     @Test
