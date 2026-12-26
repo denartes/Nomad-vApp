@@ -120,6 +120,7 @@ class VmBootTrackerTest {
             create("/proc/1/root/etc/alpine-release", "3.22.8\n")
             create("/bin/apk")
             create("/bin/ip")
+            create("/bin/blkid")
             checkNotNull(file("/sbin/init").parentFile).mkdirs()
             Files.createSymbolicLink(file("/sbin/init").toPath(), file("/bin/busybox").toPath())
             Files.createSymbolicLink(file("/proc/1/exe").toPath(), file("/bin/busybox").toPath())

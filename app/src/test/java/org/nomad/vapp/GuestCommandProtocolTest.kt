@@ -159,12 +159,13 @@ class GuestCommandProtocolTest {
         assertTrue(tracker.probeCommand.contains("/proc/1/comm"))
         assertTrue(tracker.probeCommand.contains("/proc/1/exe"))
         assertTrue(tracker.probeCommand.contains("/proc/1/root/etc/alpine-release"))
-        assertTrue(tracker.probeCommand.contains("in apk ip mount readlink grep"))
+        assertTrue(tracker.probeCommand.contains("in apk ip mount readlink grep blkid"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("DNS exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("Raw TCP exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("Repository TCP exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.contains("HTTPS exit status"))
         assertTrue(AlpineInstallCommands.networkDiagnostics.length <= 2048)
+        assertTrue(AlpineInstallCommands.mountInstalledBoot.length <= 2048)
     }
 
     @Test

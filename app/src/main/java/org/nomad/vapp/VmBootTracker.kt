@@ -3,7 +3,17 @@
 
 package org.nomad.vapp
 
-internal class VmBootTracker(private val nonce: String) {
+internal class VmBootTracker(
+    private val nonce: String,
+    private val expectedRootUuid: String? = null,
+    val recoveryBoot: Boolean = false
+) {
+    init {
+        require(expectedRootUuid == null || expectedRootUuid.matches(
+            Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}")
+        ))
+    }
+
     enum class Phase {
         STARTING, KERNEL, USERSPACE, SHELL, READY, UNHEALTHY, RECOVERY, FAILED, STOPPING, STOPPED
     }
@@ -12,6 +22,7 @@ internal class VmBootTracker(private val nonce: String) {
 
     private val marker = "NOMAD_VM_READY_$nonce"
     private val failedMarker = "NOMAD_VM_UNHEALTHY_$nonce"
+    val hasPersistentRoot: Boolean = expectedRootUuid != null
     private val recent = StringBuilder()
     private var probes = 0
     private var awaitingProbe = false
@@ -21,7 +32,7 @@ internal class VmBootTracker(private val nonce: String) {
     fun isGuestHealthy(): Boolean = phase == Phase.READY
 
     val probeCommand: String
-        get() = listOf(
+        get() = mutableListOf(
             "__nomad_ok=1",
             "__nomad_test() { __nomad_name=\$1; shift; if \"\$@\"; then " +
                 "echo \"Health check PASS: \$__nomad_name\"; else " +
@@ -43,11 +54,24 @@ internal class VmBootTracker(private val nonce: String) {
                 "echo 'Health check PASS: PID 1 name';; *) " +
                 "echo 'Health check FAIL: PID 1 name'; __nomad_ok=0;; esac",
             "__nomad_test pid1-root test -r /proc/1/root/etc/alpine-release",
-            "for __nomad_utility in apk ip mount readlink grep; do " +
+            "for __nomad_utility in apk ip mount readlink grep blkid; do " +
                 "__nomad_test \"utility \$__nomad_utility\" command -v \"\$__nomad_utility\"; done",
             "if [ \"\$__nomad_ok\" = 1 ]; then printf '\\n%s%s\\n' 'NOMAD_VM_READY_' '$nonce'; " +
                 "else printf '\\n%s%s\\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'; fi"
-        ).joinToString("; ", postfix = "\n")
+        ).apply {
+            if (expectedRootUuid != null) {
+                add(
+                    "__nomad_root_device=\$(awk '\$2 == \"/\" { print \$1; exit }' /proc/mounts); " +
+                        "__nomad_root_type=\$(awk '\$2 == \"/\" { print \$3; exit }' /proc/mounts); " +
+                        "if grep -Fq 'root=UUID=$expectedRootUuid' /proc/cmdline && " +
+                        "[ \"\$__nomad_root_type\" = ext4 ] && " +
+                        "[ \"\${'$'}{__nomad_root_device#/dev/vda}\" != \"\$__nomad_root_device\" ] && " +
+                        "[ \"\$(blkid -s UUID -o value \"\$__nomad_root_device\")\" = '$expectedRootUuid' ]; then " +
+                        "echo 'Health check PASS: persistent ext4 root'; " +
+                        "else echo 'Health check FAIL: persistent ext4 root'; __nomad_ok=0; fi"
+                )
+            }
+        }.joinToString("; ", postfix = "\n")
 
     @Synchronized
     fun accept(text: String): Observation {

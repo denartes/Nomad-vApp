@@ -41,32 +41,31 @@ internal object AlpineInstallCommands {
 
     val mountInstalledBoot = """
         set -e
+        modprobe ext4
         mkdir -p /mnt/nomad
+        umount /mnt/nomad/boot 2>/dev/null || true
+        umount /mnt/nomad 2>/dev/null || true
         rootdev=
-        for part in /dev/vda*; do
+        guest_partitions=0
+        for part in /dev/vda[0-9]*; do
             [ -b "${'$'}part" ] || continue
-            if mount "${'$'}part" /mnt/nomad 2>/dev/null &&
+            guest_partitions=${'$'}((guest_partitions + 1))
+            [ "${'$'}(blkid -s TYPE -o value "${'$'}part" 2>/dev/null)" = ext4 ] || continue
+            if mount -t ext4 -o ro,noload "${'$'}part" /mnt/nomad 2>/dev/null &&
                 [ -f /mnt/nomad/etc/alpine-release ]; then
                 rootdev=${'$'}part
                 break
             fi
             umount /mnt/nomad 2>/dev/null || true
         done
-        [ -n "${'$'}rootdev" ] || { echo 'Installed Alpine root partition not found' >&2; exit 1; }
-        cat > /mnt/nomad/etc/apk/repositories <<'NOMAD_REPOSITORIES'
-        https://dl-cdn.alpinelinux.org/alpine/v3.22/main
-        https://dl-cdn.alpinelinux.org/alpine/v3.22/community
-        NOMAD_REPOSITORIES
-        cat > /mnt/nomad/etc/network/interfaces <<'NOMAD_INTERFACES'
-        auto lo
-        iface lo inet loopback
-        auto eth0
-        iface eth0 inet dhcp
-        NOMAD_INTERFACES
-        grep -q '^ttyAMA0:' /mnt/nomad/etc/inittab ||
-            printf '%s\n' 'ttyAMA0::respawn:/bin/sh' >> /mnt/nomad/etc/inittab
-        mkdir -p /mnt/nomad/etc/runlevels/boot
-        ln -sf /etc/init.d/networking /mnt/nomad/etc/runlevels/boot/networking
+        if [ -z "${'$'}rootdev" ]; then
+            [ "${'$'}guest_partitions" -eq 0 ] || {
+                echo 'Existing guest partitions could not be identified as an installed Alpine system; refusing to format the guest disk.' >&2
+                exit 1
+            }
+            echo 'INSTALLATION_FOUND=0'
+            exit 0
+        fi
         boot_spec=${'$'}(awk '${'$'}2 == "/boot" { print ${'$'}1; exit }' /mnt/nomad/etc/fstab)
         if [ -n "${'$'}boot_spec" ]; then
             case "${'$'}boot_spec" in
@@ -74,16 +73,23 @@ internal object AlpineInstallCommands {
                 LABEL=*) bootdev=${'$'}(blkid -L "${'$'}{boot_spec#LABEL=}");;
                 *) bootdev=${'$'}boot_spec;;
             esac
+            [ -b "${'$'}bootdev" ] || { echo 'Installed /boot partition was not found' >&2; exit 1; }
             mkdir -p /mnt/nomad/boot
-            mount "${'$'}bootdev" /mnt/nomad/boot
+            mount -t ext4 -o ro,noload "${'$'}bootdev" /mnt/nomad/boot
+        else
+            bootdev=${'$'}rootdev
         fi
         root_uuid=${'$'}(blkid -s UUID -o value "${'$'}rootdev")
         [ -n "${'$'}root_uuid" ] || { echo 'Installed root filesystem has no UUID' >&2; exit 1; }
         test -s /mnt/nomad/boot/vmlinuz-virt
         test -s /mnt/nomad/boot/initramfs-virt
+        echo 'INSTALLATION_FOUND=1'
         printf 'ROOT_UUID=%s\n' "${'$'}root_uuid"
         printf 'KERNEL_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/vmlinuz-virt | tr -d ' ')"
+        printf 'KERNEL_SHA256=%s\n' "${'$'}(sha256sum /mnt/nomad/boot/vmlinuz-virt | cut -d ' ' -f 1)"
         printf 'INITRAMFS_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/initramfs-virt | tr -d ' ')"
+        printf 'INITRAMFS_SHA256=%s\n' "${'$'}(sha256sum /mnt/nomad/boot/initramfs-virt | cut -d ' ' -f 1)"
+        printf 'BOOT_UUID=%s\n' "${'$'}(blkid -s UUID -o value "${'$'}bootdev")"
     """.trimIndent()
 
     val networkDiagnostics = """

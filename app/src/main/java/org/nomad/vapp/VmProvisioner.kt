@@ -92,7 +92,8 @@ class VmProvisioner(private val context: Context) {
         val kernel: File,
         val initramfs: File,
         val disk: File,
-        val rootUuid: String? = null
+        val rootUuid: String? = null,
+        val bootRecoveryReason: String? = null
     )
 
     fun provision(onProgress: (Progress) -> Unit): RuntimeFiles {
@@ -106,12 +107,25 @@ class VmProvisioner(private val context: Context) {
         val kernel = download(directory, KERNEL, onProgress)
         val initramfs = download(directory, INITRAMFS, onProgress)
         val disk = provisionPersistentDisk(directory, DISK_SIZE_BYTES)
-        val installed = loadInstalledBootFiles(directory)
+        var installedBootError: String? = null
+        val installed = try {
+            loadInstalledBootFiles(directory)
+        } catch (failure: Exception) {
+            installedBootError = failure.message ?: failure.javaClass.simpleName
+            null
+        }
+        val bootRecoveryReason = if (installedBootError != null) {
+            "Installed boot metadata or assets failed verification; using temporary netboot for recovery. " +
+                "The guest disk was preserved. $installedBootError"
+        } else {
+            null
+        }
         return RuntimeFiles(
             installed?.kernel ?: kernel,
             installed?.initramfs ?: initramfs,
             disk,
-            installed?.rootUuid
+            installed?.rootUuid,
+            bootRecoveryReason
         )
     }
 
@@ -244,7 +258,8 @@ class VmProvisioner(private val context: Context) {
 internal data class InstalledBootFiles(
     val kernel: File,
     val initramfs: File,
-    val rootUuid: String
+    val rootUuid: String,
+    val bootUuid: String? = null
 )
 
 internal fun provisionPersistentDisk(
@@ -298,7 +313,8 @@ internal fun storeInstalledBootFiles(
     directory: File,
     rootUuid: String,
     kernelBytes: ByteArray,
-    initramfsBytes: ByteArray
+    initramfsBytes: ByteArray,
+    bootUuid: String? = null
 ): InstalledBootFiles {
     require(rootUuid.matches(Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}"))) {
         "Installed Alpine root filesystem UUID is invalid."
@@ -306,6 +322,9 @@ internal fun storeInstalledBootFiles(
     require(kernelBytes.isNotEmpty() && initramfsBytes.isNotEmpty()) {
         "Installed Alpine kernel or initramfs is empty."
     }
+    require(bootUuid == null || bootUuid.matches(
+        Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}")
+    )) { "Installed Alpine boot filesystem UUID is invalid." }
     val kernel = File(directory, "installed-vmlinuz-virt")
     val initramfs = File(directory, "installed-initramfs-virt")
     writeAtomically(kernel, kernelBytes)
@@ -313,11 +332,14 @@ internal fun storeInstalledBootFiles(
     val metadata = File(directory, "installed-boot.properties")
     val contents = listOf(
         "root_uuid=$rootUuid",
-        "kernel_sha256=${sha256(kernelBytes)}",
-        "initramfs_sha256=${sha256(initramfsBytes)}"
+        "boot_uuid=${bootUuid.orEmpty()}",
+        "kernel_bytes=${kernelBytes.size}",
+        "kernel_sha256=${bootAssetSha256(kernelBytes)}",
+        "initramfs_bytes=${initramfsBytes.size}",
+        "initramfs_sha256=${bootAssetSha256(initramfsBytes)}"
     ).joinToString("\n", postfix = "\n")
     writeAtomically(metadata, contents.toByteArray(Charsets.UTF_8))
-    return InstalledBootFiles(kernel, initramfs, rootUuid)
+    return InstalledBootFiles(kernel, initramfs, rootUuid, bootUuid)
 }
 
 internal fun loadInstalledBootFiles(directory: File): InstalledBootFiles? {
@@ -339,12 +361,21 @@ internal fun loadInstalledBootFiles(directory: File): InstalledBootFiles? {
         error("Installed Alpine boot assets are missing or invalid; guest disk was preserved.")
     }
     check(
-        sha256(kernel.readBytes()) == values["kernel_sha256"] &&
-            sha256(initramfs.readBytes()) == values["initramfs_sha256"]
+        kernel.length() == values["kernel_bytes"]?.toLongOrNull() &&
+            initramfs.length() == values["initramfs_bytes"]?.toLongOrNull() &&
+        bootAssetSha256(kernel.readBytes()) == values["kernel_sha256"] &&
+            bootAssetSha256(initramfs.readBytes()) == values["initramfs_sha256"]
     ) {
         "Installed Alpine boot assets are missing or invalid; guest disk was preserved."
     }
-    return InstalledBootFiles(kernel, initramfs, rootUuid)
+    val bootUuid = values["boot_uuid"]?.takeIf(String::isNotBlank)
+    if (bootUuid != null && !bootUuid.matches(
+            Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}")
+        )
+    ) {
+        error("Installed Alpine boot UUID is invalid; guest disk was preserved.")
+    }
+    return InstalledBootFiles(kernel, initramfs, rootUuid, bootUuid)
 }
 
 private fun writeAtomically(destination: File, bytes: ByteArray) {
@@ -365,6 +396,13 @@ private fun writeAtomically(destination: File, bytes: ByteArray) {
     }
 }
 
-private fun sha256(bytes: ByteArray): String =
+internal fun bootAssetSha256(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it) }
+
+internal fun verifyExportedBootAsset(
+    bytes: ByteArray,
+    expectedBytes: Int,
+    expectedSha256: String
+): Boolean = bytes.size == expectedBytes &&
+    bootAssetSha256(bytes).equals(expectedSha256, ignoreCase = true)

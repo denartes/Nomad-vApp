@@ -101,17 +101,32 @@ class VmProvisionerTest {
         val directory = Files.createTempDirectory("nomad-installed-boot").toFile()
         try {
             val uuid = "12345678-1234-1234-1234-123456789abc"
+            val bootUuid = "abcdef12-3456-7890-abcd-ef1234567890"
             val kernel = byteArrayOf(1, 2, 3)
             val initramfs = byteArrayOf(4, 5, 6)
-            storeInstalledBootFiles(directory, uuid, kernel, initramfs)
+            storeInstalledBootFiles(directory, uuid, kernel, initramfs, bootUuid)
 
             val installed = loadInstalledBootFiles(directory)
 
             assertEquals(uuid, installed?.rootUuid)
+            assertEquals(bootUuid, installed?.bootUuid)
             assertTrue(installed?.kernel?.readBytes()?.contentEquals(kernel) == true)
+            assertTrue(
+                File(directory, "installed-boot.properties").readText()
+                    .contains("kernel_bytes=3\n")
+            )
+            assertTrue(
+                File(directory, "installed-boot.properties").readText()
+                    .contains("initramfs_bytes=3\n")
+            )
             assertTrue(
                 LocalVmService.alpineKernelArguments(uuid).contains("root=UUID=$uuid")
             )
+            val tracker = VmBootTracker("test", uuid)
+            assertTrue(tracker.probeCommand.length <= 2048)
+            assertTrue(tracker.probeCommand.contains("root=UUID=$uuid"))
+            assertTrue(tracker.probeCommand.contains("persistent ext4 root"))
+            assertTrue(tracker.probeCommand.contains("blkid -s UUID"))
             File(directory, "installed-vmlinuz-virt").writeBytes(byteArrayOf(0))
             assertThrows(IllegalStateException::class.java) {
                 loadInstalledBootFiles(directory)
@@ -119,6 +134,19 @@ class VmProvisionerTest {
         } finally {
             directory.deleteRecursively()
         }
+    }
+
+    @Test
+    fun installedDiskInspectionUsesExt4AndNeverFormatsUnidentifiedPartitions() {
+        val inspection = AlpineInstallCommands.mountInstalledBoot
+        assertTrue(inspection.contains("modprobe ext4"))
+        assertTrue(inspection.contains("mount -t ext4 -o ro,noload"))
+        assertTrue(inspection.contains("INSTALLATION_FOUND=0"))
+        assertTrue(inspection.contains("guest_partitions"))
+        assertTrue(inspection.contains("refusing to format the guest disk"))
+        assertTrue(inspection.contains("KERNEL_SHA256="))
+        assertTrue(inspection.contains("INITRAMFS_SHA256="))
+        assertTrue(inspection.length <= 2048)
     }
 
     @Test
@@ -138,6 +166,11 @@ class VmProvisionerTest {
             )
             assertFalse(fileMatchesPinnedDigest(asset, asset.length() + 1, ""))
             assertFalse(fileMatchesPinnedDigest(asset, asset.length(), "00".repeat(32)))
+            val bytes = "verified kernel bytes".toByteArray()
+            val digest = "9b3897985a24e408de1622f771203aae6af7e480156c25eb0f3a955a67c1239c"
+            assertTrue(verifyExportedBootAsset(bytes, bytes.size, digest))
+            assertFalse(verifyExportedBootAsset(bytes, bytes.size + 1, digest))
+            assertFalse(verifyExportedBootAsset(bytes, bytes.size, "00".repeat(32)))
         } finally {
             directory.deleteRecursively()
         }

@@ -174,14 +174,17 @@ class MainActivity : Activity(), LocalVmListener {
                 vmFiles = files
                 runOnUiThread {
                     vmProgressView.visibility = android.view.View.GONE
-                    vmStatusView.text = (if (files.rootUuid == null) {
-                        "Alpine ARM64 netboot runtime verified. Guest disk: "
+                    vmStatusView.text = (if (files.rootUuid == null && files.bootRecoveryReason != null) {
+                        "Temporary Alpine netboot recovery runtime verified. Guest disk: "
+                    } else if (files.rootUuid == null) {
+                        "Temporary Alpine netboot runtime verified. Guest disk: "
                     } else {
                         "Persistent Alpine root verified. Guest disk: "
                     }) +
                         "${files.disk.length() / MEBIBYTE} MiB; " +
                         "${files.disk.parentFile?.usableSpace?.div(MEBIBYTE) ?: "unknown"} " +
-                        "MiB available on device."
+                        "MiB available on device." +
+                        (files.bootRecoveryReason?.let { "\n$it" } ?: "")
                     vmProvisionButton.isEnabled = true
                     updateVmControls()
                     if (startAfter) startGuest(files)
@@ -275,14 +278,15 @@ class MainActivity : Activity(), LocalVmListener {
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("Install Alpine on guest disk?")
+            .setTitle("Recover or install Alpine?")
             .setMessage(
-                "This runs Alpine's authenticated sys installer and erases all existing guest disk " +
-                    "contents on /dev/vda. Packages, configuration, and user files will then live " +
-                    "on the guest's persistent root filesystem."
+                "Nomad first checks the existing disk for an installed Alpine system and recovers " +
+                    "its boot files without changing guest data. Only if no installed Alpine root " +
+                    "is found will it run Alpine's sys installer, which erases /dev/vda. Packages, " +
+                    "configuration and user files then live on the persistent root filesystem."
             )
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton("Erase and install") { _, _ ->
+            .setPositiveButton("Recover / install") { _, _ ->
                 installingPersistentSystem = true
                 updateVmControls()
                 vmStatusView.text = "Installing Alpine system; this can take several minutes…"
@@ -299,8 +303,8 @@ class MainActivity : Activity(), LocalVmListener {
                             onSuccess = {
                                 restartAfterPersistentInstall = true
                                 vmStatusView.text =
-                                    "Persistent Alpine installed. Restarting into the installed root…"
-                                appendInstallText("Installation completed; exporting installed boot files.\n")
+                                    "Persistent Alpine boot assets verified. Restarting into the persistent root…"
+                                appendInstallText("Verified persistent boot assets; restarting guest.\n")
                                 vmService?.stopVm()
                             },
                             onFailure = {

@@ -43,15 +43,19 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    configuration and package list. Repeat on Wi-Fi and mobile data. Confirm the
    guest sees SLIRP's `10.0.2.3` DNS while exported diagnostics identify
    Android's upstream resolver.
-6. After normal-userspace readiness only, select **Install persistent Alpine** and confirm the destructive
-   operation only on a fresh/backup-safe guest disk. Wait for installation and
-   observe live package/setup output in the UI. Verify errors are also written
-   to `guest-install.log`. A cancellation/timeout must stop the VM, report that
-   the explicitly selected disk may be incomplete, and never silently
-   reprovision it. After successful install and automatic restart, verify the
-   status reports the installed root UUID and run
-   `uname -a`, `cat /etc/os-release`, `mount`, `df -h /`, and `echo
-   NOMAD_VM_ALIVE` through the structured command control.
+6. After normal-userspace readiness only, choose **Recover / install**. Nomad
+   first loads ext4 and checks existing partitions read-only with `noload`.
+   If it finds an Alpine root, confirm it exports the installed kernel and
+   initramfs without running setup-disk or changing guest files. On a fresh,
+   blank disk only, confirm the destructive sys install. Any existing
+   partitions that cannot be identified as Alpine must be preserved. Observe
+   live setup output; verify errors are recorded in `guest-install.log`. After
+   completion, confirm asset byte counts and SHA-256 checks pass and metadata
+   is written before the restart. On restart, verify UI says **persistent
+   Alpine guest** and the health results confirm the expected UUID argument and
+   an ext4 `/` mount from `/dev/vda`; a failed persistent boot must not
+   automatically restart as netboot. Run `uname -a`, `cat /etc/os-release`,
+   `mount`, `df -h /`, and `echo NOMAD_VM_ALIVE`.
    Verify stdout, stderr and exit status for successful and failing commands.
    Check that console input, other commands and installation are disabled while
    a command runs and restored afterwards. Stop the VM during a running command
@@ -60,6 +64,11 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    `apk info -v` lists the installed package. Shut down using the VM control,
    restart the app and VM, and execute `curl --version` again without reinstalling.
    Create a file under `/root`, restart, and verify its contents. Repeat the
+   file and package checks after force-closing and relaunching the Android app.
+   Confirm the default temporary netboot mode is explicitly labeled when
+   installed boot metadata is absent or corrupt; use recovery to export the
+   existing disk's boot assets instead of reinstalling.
+   Repeat the
    DHCP/DNS/HTTPS diagnostic on Wi-Fi and mobile data and after a network
    change. Confirm Android network/DNS changes appear in diagnostics; restart
    the guest after a DNS resolver change, then retest outbound HTTPS.

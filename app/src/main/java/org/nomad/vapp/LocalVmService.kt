@@ -113,8 +113,22 @@ class LocalVmService : Service() {
             stopping = false
             starting = true
             logWarning = null
-            bootTracker = VmBootTracker(UUID.randomUUID().toString().replace("-", ""))
-            updateState("Starting QEMU-Henge Linux VM…")
+            bootTracker = VmBootTracker(
+                UUID.randomUUID().toString().replace("-", ""),
+                files.rootUuid,
+                files.bootRecoveryReason != null
+            )
+            updateState(
+                if (files.rootUuid == null) {
+                    if (files.bootRecoveryReason == null) {
+                        "Starting temporary Alpine netboot environment with QEMU-Henge…"
+                    } else {
+                        "Starting temporary Alpine netboot recovery environment with QEMU-Henge…"
+                    }
+                } else {
+                    "Starting persistent Alpine guest with QEMU-Henge…"
+                }
+            )
             try {
                 Thread({ runVm(emulator, files) }, "nomad-qemu-vm").start()
             } catch (failure: Exception) {
@@ -221,115 +235,172 @@ class LocalVmService : Service() {
             onComplete(Result.failure(IllegalStateException("Persistent Alpine is already installed.")))
             return
         }
+        preparePersistentAlpine(files, onProgress) { result ->
+            result.fold(
+                onSuccess = { onComplete(Result.success(it)) },
+                onFailure = { onComplete(Result.failure(it)) }
+            )
+        }
+    }
+
+    private fun preparePersistentAlpine(
+        files: VmProvisioner.RuntimeFiles,
+        onProgress: (String) -> Unit,
+        onComplete: (Result<VmProvisioner.RuntimeFiles>) -> Unit
+    ) {
         executeGuestCommand(
-            AlpineInstallCommands.installSystem,
-            timeoutMs = INSTALL_TIMEOUT_MS,
+            AlpineInstallCommands.mountInstalledBoot,
+            timeoutMs = INSTALL_EXPORT_TIMEOUT_MS,
             maxOutputBytes = INSTALL_OUTPUT_LIMIT,
-            resultLogName = "guest-install.log",
-            streamOutput = true,
-            stopVmOnFailure = true,
-            onProgress = onProgress
-        ) { installResult ->
-            val install = installResult.getOrElse {
+            recordResult = false
+        ) { detectionResult ->
+            val detection = detectionResult.getOrElse {
                 onComplete(Result.failure(it))
                 return@executeGuestCommand
             }
-            if (install.exitCode != 0) {
+            if (detection.exitCode != 0) {
                 onComplete(
                     Result.failure(
                         IllegalStateException(
-                            "Alpine installation failed (exit ${install.exitCode}). " +
-                                install.stderr.ifBlank { install.stdout }.take(MAX_COMMAND_ERROR_CHARS)
+                            "Unable to inspect existing Alpine partitions (exit ${detection.exitCode}). " +
+                                detection.stderr.ifBlank { detection.stdout }.take(MAX_COMMAND_ERROR_CHARS)
                         )
                     )
                 )
                 return@executeGuestCommand
             }
+            if (detection.stdout.lineSequence().any { it == "INSTALLATION_FOUND=1" }) {
+                onProgress("Existing Alpine installation found; recovering boot files read-only.\n")
+                exportInstalledAlpine(files, detection.stdout, onComplete)
+                return@executeGuestCommand
+            }
+            onProgress("No existing Alpine installation detected on the blank guest disk.\n")
             executeGuestCommand(
-                AlpineInstallCommands.mountInstalledBoot,
-                timeoutMs = INSTALL_EXPORT_TIMEOUT_MS,
+                AlpineInstallCommands.installSystem,
+                timeoutMs = INSTALL_TIMEOUT_MS,
                 maxOutputBytes = INSTALL_OUTPUT_LIMIT,
-                recordResult = false
-            ) { mountResult ->
-                val mount = mountResult.getOrElse {
+                resultLogName = "guest-install.log",
+                streamOutput = true,
+                stopVmOnFailure = true,
+                onProgress = onProgress
+            ) { installResult ->
+                val install = installResult.getOrElse {
                     onComplete(Result.failure(it))
                     return@executeGuestCommand
                 }
-                if (mount.exitCode != 0) {
+                if (install.exitCode != 0) {
                     onComplete(
                         Result.failure(
                             IllegalStateException(
-                                "Unable to locate installed Alpine boot files (exit ${mount.exitCode}). " +
-                                    mount.stderr.ifBlank { mount.stdout }.take(MAX_COMMAND_ERROR_CHARS)
+                                "Alpine installation failed (exit ${install.exitCode}). " +
+                                    install.stderr.ifBlank { install.stdout }.take(MAX_COMMAND_ERROR_CHARS)
                             )
                         )
                     )
                     return@executeGuestCommand
                 }
-                val rootUuid = Regex("(?m)^ROOT_UUID=([A-Fa-f0-9-]{36})$")
-                    .find(mount.stdout)?.groupValues?.get(1)
-                val kernelBytes = Regex("(?m)^KERNEL_BYTES=(\\d+)$")
-                    .find(mount.stdout)?.groupValues?.get(1)?.toIntOrNull()
-                val initramfsBytes = Regex("(?m)^INITRAMFS_BYTES=(\\d+)$")
-                    .find(mount.stdout)?.groupValues?.get(1)?.toIntOrNull()
-                if (rootUuid == null || kernelBytes == null || initramfsBytes == null) {
-                    onComplete(
-                        Result.failure(
-                            IllegalStateException("Installed root identity or boot asset sizes were not reported.")
-                        )
-                    )
-                    return@executeGuestCommand
-                }
-                exportInstalledBootFile(
-                    files,
-                    "vmlinuz-virt",
-                    INSTALL_KERNEL_FILE_LIMIT,
-                    kernelBytes
-                ) { kernelResult ->
-                    val kernel = kernelResult.getOrElse {
+                executeGuestCommand(
+                    AlpineInstallCommands.mountInstalledBoot,
+                    timeoutMs = INSTALL_EXPORT_TIMEOUT_MS,
+                    maxOutputBytes = INSTALL_OUTPUT_LIMIT,
+                    recordResult = false
+                ) { prepareResult ->
+                    val prepared = prepareResult.getOrElse {
                         onComplete(Result.failure(it))
-                        return@exportInstalledBootFile
+                        return@executeGuestCommand
                     }
-                    exportInstalledBootFile(
-                        files,
-                        "initramfs-virt",
-                        INSTALL_INITRAMFS_FILE_LIMIT,
-                        initramfsBytes
-                    ) { initramfsResult ->
-                        val initramfs = initramfsResult.getOrElse {
-                            onComplete(Result.failure(it))
-                            return@exportInstalledBootFile
-                        }
-                        try {
-                            val installed = storeInstalledBootFiles(
-                                checkNotNull(files.disk.parentFile),
-                                rootUuid,
-                                kernel,
-                                initramfs
-                            )
-                            onComplete(
-                                Result.success(
-                                    files.copy(
-                                        kernel = installed.kernel,
-                                        initramfs = installed.initramfs,
-                                        rootUuid = installed.rootUuid
-                                    )
+                    if (prepared.exitCode != 0 ||
+                        prepared.stdout.lineSequence().none { it == "INSTALLATION_FOUND=1" }
+                    ) {
+                        onComplete(
+                            Result.failure(
+                                IllegalStateException(
+                                    "Alpine setup completed but installed ext4 root and boot assets " +
+                                        "could not be verified. Guest disk was preserved."
                                 )
                             )
-                        } catch (failure: Exception) {
-                            onComplete(Result.failure(failure))
-                        }
+                        )
+                    } else {
+                        exportInstalledAlpine(files, prepared.stdout, onComplete)
                     }
                 }
             }
         }
     }
 
-    private fun exportInstalledBootFile(
+    private fun exportInstalledAlpine(
         files: VmProvisioner.RuntimeFiles,
+        report: String,
+        onComplete: (Result<VmProvisioner.RuntimeFiles>) -> Unit
+    ) {
+        val values = Regex("(?m)^([A-Z0-9_]+)=(.*)$").findAll(report)
+            .associate { it.groupValues[1] to it.groupValues[2] }
+        val rootUuid = values["ROOT_UUID"]
+        val bootUuid = values["BOOT_UUID"]
+        val kernelBytes = values["KERNEL_BYTES"]?.toIntOrNull()
+        val kernelSha256 = values["KERNEL_SHA256"]
+        val initramfsBytes = values["INITRAMFS_BYTES"]?.toIntOrNull()
+        val initramfsSha256 = values["INITRAMFS_SHA256"]
+        if (rootUuid == null || bootUuid.isNullOrBlank() ||
+            kernelBytes == null || kernelBytes !in 1..INSTALL_KERNEL_FILE_LIMIT ||
+            initramfsBytes == null || initramfsBytes !in 1..INSTALL_INITRAMFS_FILE_LIMIT ||
+            kernelSha256 == null || !kernelSha256.matches(Regex("[a-fA-F0-9]{64}")) ||
+            initramfsSha256 == null || !initramfsSha256.matches(Regex("[a-fA-F0-9]{64}"))
+        ) {
+            onComplete(Result.failure(IllegalStateException(
+                "Installed root, boot UUID, sizes or checksums were not reported correctly."
+            )))
+            return
+        }
+        exportInstalledBootFile(
+            "vmlinuz-virt",
+            INSTALL_KERNEL_FILE_LIMIT,
+            kernelBytes,
+            kernelSha256
+        ) { kernelResult ->
+            val kernel = kernelResult.getOrElse {
+                onComplete(Result.failure(it))
+                return@exportInstalledBootFile
+            }
+            exportInstalledBootFile(
+                "initramfs-virt",
+                INSTALL_INITRAMFS_FILE_LIMIT,
+                initramfsBytes,
+                initramfsSha256
+            ) { initramfsResult ->
+                val initramfs = initramfsResult.getOrElse {
+                    onComplete(Result.failure(it))
+                    return@exportInstalledBootFile
+                }
+                try {
+                    val installed = storeInstalledBootFiles(
+                        checkNotNull(files.disk.parentFile),
+                        rootUuid,
+                        kernel,
+                        initramfs,
+                        bootUuid
+                    )
+                    onComplete(
+                        Result.success(
+                            files.copy(
+                                kernel = installed.kernel,
+                                initramfs = installed.initramfs,
+                                rootUuid = installed.rootUuid
+                            )
+                        )
+                    )
+                } catch (failure: Exception) {
+                    onComplete(Result.failure(failure))
+                }
+            }
+        }
+    }
+
+    private fun exportInstalledBootFile(
         filename: String,
         maxBytes: Int,
         expectedBytes: Int,
+        expectedSha256: String,
         onComplete: (Result<ByteArray>) -> Unit
     ) {
         executeGuestCommand(
@@ -342,12 +413,15 @@ class LocalVmService : Service() {
                 onComplete(Result.failure(it))
                 return@executeGuestCommand
             }
-            if (response.exitCode != 0 || response.stdoutBytes.size != expectedBytes) {
+            if (response.exitCode != 0 ||
+                !verifyExportedBootAsset(response.stdoutBytes, expectedBytes, expectedSha256)
+            ) {
                 onComplete(
                     Result.failure(
                         IllegalStateException(
-                            "Unable to export installed $filename (exit ${response.exitCode}). " +
-                                response.stderr.take(MAX_COMMAND_ERROR_CHARS)
+                            "Unable to verify exported $filename: expected $expectedBytes bytes " +
+                                "with SHA-256 $expectedSha256, received ${response.stdoutBytes.size} bytes " +
+                                "with SHA-256 ${bootAssetSha256(response.stdoutBytes)}."
                         )
                     )
                 )
@@ -602,10 +676,12 @@ class LocalVmService : Service() {
                             )
                             VmBootTracker.Phase.SHELL -> updateState("Guest shell starting; checking interaction.")
                             VmBootTracker.Phase.READY -> updateState(
-                                "Guest ready: Alpine PID 1, root userspace and required utilities verified."
+                                "Guest ready: ${if (tracker.hasPersistentRoot) "persistent ext4 root" else if (tracker.recoveryBoot) "temporary recovery netboot" else "temporary netboot"}; " +
+                                    "Alpine PID 1, root userspace and required utilities verified."
                             )
                             VmBootTracker.Phase.UNHEALTHY -> updateState(
-                                "Guest health checks failed after 3 attempts; see console for individual results."
+                                "Guest health checks failed after 3 attempts; " +
+                                    "persistent boot will not fall back to netboot. See console for details."
                             )
                             VmBootTracker.Phase.RECOVERY -> updateState(
                                 "Guest is in Alpine recovery/emergency shell; " +
