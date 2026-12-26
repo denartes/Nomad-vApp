@@ -14,7 +14,9 @@ import java.net.URL
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 
@@ -89,8 +91,8 @@ class VmProvisioner(private val context: Context) {
     data class RuntimeFiles(
         val kernel: File,
         val initramfs: File,
-        val modloop: File,
-        val disk: File
+        val disk: File,
+        val rootUuid: String? = null
     )
 
     fun provision(onProgress: (Progress) -> Unit): RuntimeFiles {
@@ -103,9 +105,14 @@ class VmProvisioner(private val context: Context) {
         }
         val kernel = download(directory, KERNEL, onProgress)
         val initramfs = download(directory, INITRAMFS, onProgress)
-        val modloop = download(directory, MODLOOP, onProgress)
         val disk = provisionPersistentDisk(directory, DISK_SIZE_BYTES)
-        return RuntimeFiles(kernel, initramfs, modloop, disk)
+        val installed = loadInstalledBootFiles(directory)
+        return RuntimeFiles(
+            installed?.kernel ?: kernel,
+            installed?.initramfs ?: initramfs,
+            disk,
+            installed?.rootUuid
+        )
     }
 
     private fun download(
@@ -207,7 +214,13 @@ class VmProvisioner(private val context: Context) {
 
     companion object {
         const val ALPINE_VERSION = "3.22.8"
-        const val DISK_SIZE_BYTES = 512L * 1024 * 1024
+        const val DISK_SIZE_BYTES = 2L * 1024 * 1024 * 1024
+        const val LEGACY_DISK_SIZE_BYTES = 512L * 1024 * 1024
+        const val ALPINE_REPOSITORY_URL =
+            "https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
+        const val MODLOOP_URL =
+            "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/" +
+                "netboot-3.22.8/modloop-virt"
         private const val BUFFER_BYTES = 64 * 1024
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 30_000
@@ -225,23 +238,34 @@ class VmProvisioner(private val context: Context) {
             8_922_335,
             "0f7da92ca19e6b87b8f0a250e3ce84cc8335c16b2369b18d96f68cc486d638b8"
         )
-        private val MODLOOP = Component(
-            "modloop-virt",
-            "$BASE_URL/modloop-virt",
-            16_412_672,
-            "fb554a7704d5abbb7a8f2dcd8d6b09f67ceaef86a1ffa5576a9dc6a1a65ec320"
-        )
     }
 }
 
-internal fun provisionPersistentDisk(directory: File, expectedBytes: Long): File {
+internal data class InstalledBootFiles(
+    val kernel: File,
+    val initramfs: File,
+    val rootUuid: String
+)
+
+internal fun provisionPersistentDisk(
+    directory: File,
+    expectedBytes: Long,
+    legacyBytes: Long = VmProvisioner.LEGACY_DISK_SIZE_BYTES
+): File {
     require(expectedBytes > 0) { "Guest disk capacity must be positive." }
     val disk = File(directory, "guest-data.raw")
     GuestDiskLock.acquire(disk).use {
         if (disk.exists()) {
-            check(disk.isFile && disk.length() == expectedBytes) {
-                "Existing guest disk has an unexpected size; it was preserved. " +
-                    "Back it up or remove it explicitly before provisioning another disk."
+            check(disk.isFile) { "Existing guest disk is not a regular file." }
+            if (disk.length() < expectedBytes) {
+                check(disk.length() == legacyBytes) {
+                    "Existing guest disk has an unexpected size; it was preserved. " +
+                        "Back it up and expand it explicitly before provisioning."
+                }
+                RandomAccessFile(disk, "rw").use { file ->
+                    file.setLength(expectedBytes)
+                    file.fd.sync()
+                }
             }
             return disk
         }
@@ -269,3 +293,78 @@ internal fun provisionPersistentDisk(directory: File, expectedBytes: Long): File
     }
     return disk
 }
+
+internal fun storeInstalledBootFiles(
+    directory: File,
+    rootUuid: String,
+    kernelBytes: ByteArray,
+    initramfsBytes: ByteArray
+): InstalledBootFiles {
+    require(rootUuid.matches(Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}"))) {
+        "Installed Alpine root filesystem UUID is invalid."
+    }
+    require(kernelBytes.isNotEmpty() && initramfsBytes.isNotEmpty()) {
+        "Installed Alpine kernel or initramfs is empty."
+    }
+    val kernel = File(directory, "installed-vmlinuz-virt")
+    val initramfs = File(directory, "installed-initramfs-virt")
+    writeAtomically(kernel, kernelBytes)
+    writeAtomically(initramfs, initramfsBytes)
+    val metadata = File(directory, "installed-boot.properties")
+    val contents = listOf(
+        "root_uuid=$rootUuid",
+        "kernel_sha256=${sha256(kernelBytes)}",
+        "initramfs_sha256=${sha256(initramfsBytes)}"
+    ).joinToString("\n", postfix = "\n")
+    writeAtomically(metadata, contents.toByteArray(Charsets.UTF_8))
+    return InstalledBootFiles(kernel, initramfs, rootUuid)
+}
+
+internal fun loadInstalledBootFiles(directory: File): InstalledBootFiles? {
+    val metadata = File(directory, "installed-boot.properties")
+    if (!metadata.isFile) return null
+    val values = metadata.readLines().mapNotNull { line ->
+        val separator = line.indexOf('=')
+        if (separator <= 0) null else line.substring(0, separator) to line.substring(separator + 1)
+    }.toMap()
+    val rootUuid = checkNotNull(values["root_uuid"]) {
+        "Installed Alpine boot metadata is incomplete; guest disk was preserved."
+    }
+    if (!rootUuid.matches(Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}"))) {
+        error("Installed Alpine root UUID is invalid; guest disk was preserved.")
+    }
+    val kernel = File(directory, "installed-vmlinuz-virt")
+    val initramfs = File(directory, "installed-initramfs-virt")
+    check(kernel.isFile && initramfs.isFile) {
+        error("Installed Alpine boot assets are missing or invalid; guest disk was preserved.")
+    }
+    check(
+        sha256(kernel.readBytes()) == values["kernel_sha256"] &&
+            sha256(initramfs.readBytes()) == values["initramfs_sha256"]
+    ) {
+        "Installed Alpine boot assets are missing or invalid; guest disk was preserved."
+    }
+    return InstalledBootFiles(kernel, initramfs, rootUuid)
+}
+
+private fun writeAtomically(destination: File, bytes: ByteArray) {
+    val partial = File(destination.parentFile, "${destination.name}.part")
+    FileOutputStream(partial).use {
+        it.write(bytes)
+        it.fd.sync()
+    }
+    try {
+        Files.move(
+            partial.toPath(),
+            destination.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE
+        )
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+private fun sha256(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }

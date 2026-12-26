@@ -89,6 +89,48 @@
             android:layout_height="wrap_content"
             android:text="@string/vm_send" />
 
+        <EditText
+            android:id="@+id/vm_command"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="@string/vm_command_hint"
+            android:inputType="text"
+            android:singleLine="true" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/vm_execute_command"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/vm_execute_command" />
+
+            <Button
+                android:id="@+id/vm_guest_diagnostics"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/vm_guest_diagnostics" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/vm_install_persistent"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/vm_install_persistent" />
+
+        <TextView
+            android:id="@+id/vm_command_result"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:paddingTop="8dp"
+            android:textIsSelectable="true" />
+
         <Button
             android:id="@+id/vm_export_logs"
             android:layout_width="match_parent"

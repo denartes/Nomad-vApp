@@ -68,8 +68,57 @@ class VmProvisionerTest {
     }
 
     @Test
-    fun alpineBootArgumentsIdentifyAttachedModloopDevice() {
-        assertTrue(LocalVmService.ALPINE_KERNEL_ARGUMENTS.contains("modloop=/dev/vdb"))
+    fun alpineBootUsesRemoteModloopAndTrustedRepositories() {
+        val arguments = LocalVmService.alpineKernelArguments(null)
+        assertFalse(arguments.contains("modloop=/dev/vdb"))
+        assertTrue(arguments.contains("modloop=https://"))
+        assertTrue(VmProvisioner.MODLOOP_URL.startsWith("https://"))
+        assertTrue(VmProvisioner.ALPINE_REPOSITORY_URL.endsWith("/v3.22/main"))
+    }
+
+    @Test
+    fun legacyDiskCanGrowWithoutChangingItsExistingBytes() {
+        val directory = Files.createTempDirectory("nomad-disk-upgrade").toFile()
+        try {
+            val existing = File(directory, "guest-data.raw").apply {
+                RandomAccessFile(this, "rw").use { file ->
+                    file.setLength(4096)
+                    file.seek(0)
+                    file.write("keep".toByteArray())
+                }
+            }
+            val original = existing.readBytes()
+            val grown = provisionPersistentDisk(directory, 8192, 4096)
+            assertEquals(8192L, grown.length())
+            assertTrue(original.contentEquals(existing.readBytes().copyOf(original.size)))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun installedBootPairIsVerifiedAndSelectedForPersistentRootBoot() {
+        val directory = Files.createTempDirectory("nomad-installed-boot").toFile()
+        try {
+            val uuid = "12345678-1234-1234-1234-123456789abc"
+            val kernel = byteArrayOf(1, 2, 3)
+            val initramfs = byteArrayOf(4, 5, 6)
+            storeInstalledBootFiles(directory, uuid, kernel, initramfs)
+
+            val installed = loadInstalledBootFiles(directory)
+
+            assertEquals(uuid, installed?.rootUuid)
+            assertTrue(installed?.kernel?.readBytes()?.contentEquals(kernel) == true)
+            assertTrue(
+                LocalVmService.alpineKernelArguments(uuid).contains("root=UUID=$uuid")
+            )
+            File(directory, "installed-vmlinuz-virt").writeBytes(byteArrayOf(0))
+            assertThrows(IllegalStateException::class.java) {
+                loadInstalledBootFiles(directory)
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test

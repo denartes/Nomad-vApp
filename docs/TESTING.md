@@ -24,24 +24,26 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    mount entries.
 3. Provision the Alpine guest from the VM controls. Record each downloaded
    asset's verification result and provisioning error, if any. Confirm the UI
-   reports the logical guest disk capacity and remaining device storage. Repeat
-   provisioning and confirm the existing disk is unchanged; an unexpected-size
-   disk must be preserved with an error, not replaced.
-4. Start the VM, enter credentials if the console requests login, and wait
-   for the shell handshake. Execute `uname -a`, `cat /etc/os-release`,
-   `free -m`, and `echo NOMAD_VM_ALIVE`. Confirm the serial log shows that
-   `/dev/vdb` was mounted as the modloop; the `modloop=/dev/vdb` boot argument
-   is a build change, not evidence that the earlier mount failure is resolved.
-   Check DHCP, DNS, outbound TCP and HTTPS. User-mode networking has no host
-   port forwarding by default. Confirm connectivity after changing Wi-Fi or
-   mobile data, including after restarting the guest if needed.
-5. The writable `/dev/vda` disk is currently blank from Alpine's perspective:
-   it is not formatted, mounted, or configured as a persistent root. Therefore
-   guest files and packages do not yet survive restart. Do not report storage,
-   `apk` installation/removal, or package persistence as accepted until a
-   persistent guest filesystem and package workflow have been implemented and
-   verified.
-6. Confirm cleanup after normal shutdown and forced termination; share APK
+   reports guest disk capacity and available device storage. Repeat provisioning
+   and confirm disk contents are unchanged; a nonempty or unexpected-size disk
+   must be preserved.
+4. Start the netboot VM and wait for the serial-shell handshake. Confirm that
+   Alpine retrieves and mounts the module loop from its HTTPS URL. Use the
+   Network/package check button and record DHCP address, route, DNS resolver,
+   HTTPS exit status, package list, and any APK error output.
+5. Select **Install persistent Alpine system** and confirm the destructive
+   operation only on a fresh/backup-safe guest disk. Wait for installation and
+   automatic restart. Verify the status reports the installed root UUID and run
+   `uname -a`, `cat /etc/os-release`, `mount`, `df -h /`, and `echo
+   NOMAD_VM_ALIVE` through the structured command control.
+6. Run `apk update`, `apk add --no-cache curl`, and `curl --version`; confirm
+   `apk info -v` lists the installed package. Shut down using the VM control,
+   restart the app and VM, and execute `curl --version` again without reinstalling.
+   Create a file under `/root`, restart, and verify its contents. Repeat the
+   DHCP/DNS/HTTPS diagnostic on Wi-Fi and mobile data and after a network
+   change. Confirm Android network/DNS changes appear in diagnostics; restart
+   the guest after a DNS resolver change, then retest outbound HTTPS.
+7. Confirm cleanup after normal shutdown and forced termination; share APK
    version, device build and exported VM logs. The export contains guest
    serial output and emulator stderr and may contain private guest data.
    Logs are retained for the latest run and replaced at the next start. Do not claim success until

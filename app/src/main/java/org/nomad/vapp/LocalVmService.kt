@@ -11,6 +11,8 @@ import android.app.Service
 import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -55,15 +57,34 @@ class LocalVmService : Service() {
     @Volatile private var qmpConnected = false
     private var starting = false
     @Volatile private var stopping = false
+    private var commandCapture: GuestCommandCapture? = null
     @Volatile private var state = "Stopped"
     @Volatile private var logWarning: String? = null
     @Volatile private var bootTracker: VmBootTracker? = null
+    @Volatile private var androidNetworkDescription = "Android network state has not been observed."
+    @Volatile private var slirpDns = "system default"
     private val logDirectory get() = File(filesDir, "vm/logs")
+    private val connectivityManager get() = getSystemService(ConnectivityManager::class.java)
+    private var networkCallbackRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            refreshNetworkDescription(network)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            refreshNetworkDescription(network, capabilities)
+        }
+
+        override fun onLost(network: Network) {
+            refreshNetworkDescription(connectivityManager.activeNetwork)
+        }
+    }
 
     fun serialLog(): File = File(logDirectory, "guest-serial.log")
     fun emulatorLog(): File = File(logDirectory, "emulator.log")
     fun logStatus(): String = logWarning ?: "VM log capture active or complete."
     fun qmpStatus(): String = if (qmpConnected) "connected" else "not connected"
+    fun networkStatus(): String = "$androidNetworkDescription; SLIRP DNS=$slirpDns"
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -102,8 +123,196 @@ class LocalVmService : Service() {
         }
     }
 
+    internal fun executeGuestCommand(
+        command: String,
+        timeoutMs: Long = COMMAND_TIMEOUT_MS,
+        maxOutputBytes: Int = GuestCommandCapture.DEFAULT_OUTPUT_BYTES,
+        recordResult: Boolean = true,
+        resultLogName: String = "guest-command.log",
+        onComplete: (Result<GuestCommandResult>) -> Unit
+    ) {
+        val token = GuestCommandCapture.newToken()
+        val capture = GuestCommandCapture(token, maxOutputBytes)
+        try {
+            val request = GuestCommandCapture.shellCommand(token, command, maxOutputBytes)
+            synchronized(lock) {
+                check(bootTracker?.phase == VmBootTracker.Phase.READY && !stopping) {
+                    "Guest command execution requires a ready guest."
+                }
+                check(commandCapture == null) { "Another guest command is still running." }
+                check(consoleInput != null) { "Guest serial console is not connected." }
+                commandCapture = capture
+            }
+            Thread({
+                val result = try {
+                    sendConsoleInput(request)
+                    val response = capture.await(timeoutMs)
+                        ?: error("Guest command timed out after ${timeoutMs / 1000} seconds.")
+                    if (recordResult) recordCommandResult(response, resultLogName)
+                    Result.success(response)
+                } catch (failure: Exception) {
+                    sendConsoleInput("\u0003")
+                    Result.failure(failure)
+                } finally {
+                    synchronized(lock) {
+                        if (commandCapture === capture) commandCapture = null
+                    }
+                }
+                onComplete(result)
+            }, "nomad-guest-command").start()
+        } catch (failure: Exception) {
+            synchronized(lock) {
+                if (commandCapture === capture) commandCapture = null
+            }
+            onComplete(Result.failure(failure))
+        }
+    }
+
+    fun installPersistentAlpine(
+        files: VmProvisioner.RuntimeFiles,
+        onComplete: (Result<VmProvisioner.RuntimeFiles>) -> Unit
+    ) {
+        if (files.rootUuid != null) {
+            onComplete(Result.failure(IllegalStateException("Persistent Alpine is already installed.")))
+            return
+        }
+        executeGuestCommand(
+            AlpineInstallCommands.installSystem,
+            timeoutMs = INSTALL_TIMEOUT_MS,
+            maxOutputBytes = INSTALL_OUTPUT_LIMIT,
+            resultLogName = "guest-install.log"
+        ) { installResult ->
+            val install = installResult.getOrElse {
+                onComplete(Result.failure(it))
+                return@executeGuestCommand
+            }
+            if (install.exitCode != 0) {
+                onComplete(
+                    Result.failure(
+                        IllegalStateException(
+                            "Alpine installation failed (exit ${install.exitCode}). " +
+                                install.stderr.ifBlank { install.stdout }.take(MAX_COMMAND_ERROR_CHARS)
+                        )
+                    )
+                )
+                return@executeGuestCommand
+            }
+            executeGuestCommand(
+                AlpineInstallCommands.mountInstalledBoot,
+                timeoutMs = INSTALL_EXPORT_TIMEOUT_MS,
+                maxOutputBytes = INSTALL_OUTPUT_LIMIT,
+                recordResult = false
+            ) { mountResult ->
+                val mount = mountResult.getOrElse {
+                    onComplete(Result.failure(it))
+                    return@executeGuestCommand
+                }
+                if (mount.exitCode != 0) {
+                    onComplete(
+                        Result.failure(
+                            IllegalStateException(
+                                "Unable to locate installed Alpine boot files (exit ${mount.exitCode}). " +
+                                    mount.stderr.ifBlank { mount.stdout }.take(MAX_COMMAND_ERROR_CHARS)
+                            )
+                        )
+                    )
+                    return@executeGuestCommand
+                }
+                val rootUuid = Regex("(?m)^ROOT_UUID=([A-Fa-f0-9-]{36})$")
+                    .find(mount.stdout)?.groupValues?.get(1)
+                val kernelBytes = Regex("(?m)^KERNEL_BYTES=(\\d+)$")
+                    .find(mount.stdout)?.groupValues?.get(1)?.toIntOrNull()
+                val initramfsBytes = Regex("(?m)^INITRAMFS_BYTES=(\\d+)$")
+                    .find(mount.stdout)?.groupValues?.get(1)?.toIntOrNull()
+                if (rootUuid == null || kernelBytes == null || initramfsBytes == null) {
+                    onComplete(
+                        Result.failure(
+                            IllegalStateException("Installed root identity or boot asset sizes were not reported.")
+                        )
+                    )
+                    return@executeGuestCommand
+                }
+                exportInstalledBootFile(
+                    files,
+                    "vmlinuz-virt",
+                    INSTALL_KERNEL_FILE_LIMIT,
+                    kernelBytes
+                ) { kernelResult ->
+                    val kernel = kernelResult.getOrElse {
+                        onComplete(Result.failure(it))
+                        return@exportInstalledBootFile
+                    }
+                    exportInstalledBootFile(
+                        files,
+                        "initramfs-virt",
+                        INSTALL_INITRAMFS_FILE_LIMIT,
+                        initramfsBytes
+                    ) { initramfsResult ->
+                        val initramfs = initramfsResult.getOrElse {
+                            onComplete(Result.failure(it))
+                            return@exportInstalledBootFile
+                        }
+                        try {
+                            val installed = storeInstalledBootFiles(
+                                checkNotNull(files.disk.parentFile),
+                                rootUuid,
+                                kernel,
+                                initramfs
+                            )
+                            onComplete(
+                                Result.success(
+                                    files.copy(
+                                        kernel = installed.kernel,
+                                        initramfs = installed.initramfs,
+                                        rootUuid = installed.rootUuid
+                                    )
+                                )
+                            )
+                        } catch (failure: Exception) {
+                            onComplete(Result.failure(failure))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun exportInstalledBootFile(
+        files: VmProvisioner.RuntimeFiles,
+        filename: String,
+        maxBytes: Int,
+        expectedBytes: Int,
+        onComplete: (Result<ByteArray>) -> Unit
+    ) {
+        executeGuestCommand(
+            "cat /mnt/nomad/boot/$filename",
+            timeoutMs = INSTALL_EXPORT_TIMEOUT_MS,
+            maxOutputBytes = maxBytes,
+            recordResult = false
+        ) { result ->
+            val response = result.getOrElse {
+                onComplete(Result.failure(it))
+                return@executeGuestCommand
+            }
+            if (response.exitCode != 0 || response.stdoutBytes.size != expectedBytes) {
+                onComplete(
+                    Result.failure(
+                        IllegalStateException(
+                            "Unable to export installed $filename (exit ${response.exitCode}). " +
+                                response.stderr.take(MAX_COMMAND_ERROR_CHARS)
+                        )
+                    )
+                )
+                return@executeGuestCommand
+            }
+            onComplete(Result.success(response.stdoutBytes))
+        }
+    }
+
     fun isVmActive(): Boolean = synchronized(lock) { starting || process != null }
     fun isConsoleAvailable(): Boolean = synchronized(lock) { consoleInput != null && !stopping }
+    fun isGuestReady(): Boolean =
+        synchronized(lock) { bootTracker?.phase == VmBootTracker.Phase.READY && !stopping }
 
     fun sendConsoleInput(text: String) {
         synchronized(lock) {
@@ -166,14 +375,10 @@ class LocalVmService : Service() {
             "-kernel", files.kernel.absolutePath,
             "-initrd", files.initramfs.absolutePath,
             "-append",
-            "$ALPINE_KERNEL_ARGUMENTS " +
-                "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
+            alpineKernelArguments(files.rootUuid),
             "-drive", "if=none,id=guestdisk,file=${files.disk.absolutePath},format=raw",
             "-device", "virtio-blk-device,drive=guestdisk",
-            "-drive",
-            "if=none,id=modloop,file=${files.modloop.absolutePath},format=raw,readonly=on",
-            "-device", "virtio-blk-device,drive=modloop",
-            "-netdev", "user,id=net0",
+            "-netdev", slirpNetworkArguments(),
             "-device", "virtio-net-device,netdev=net0",
             "-display", "none",
             "-serial", "stdio",
@@ -199,7 +404,6 @@ class LocalVmService : Service() {
             val builder = ProcessBuilder(command)
             builder.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
             builder.environment()["QEMU_AUDIO_DRV"] = "aaudio"
-            guestDnsServer()?.let { builder.environment()["SLIRP_DNS_SERVER"] = it }
             diskLock = GuestDiskLock.acquire(files.disk)
             val child = synchronized(lock) {
                 if (stopping) {
@@ -265,6 +469,8 @@ class LocalVmService : Service() {
                 process = null
                 starting = false
                 consoleInput = null
+                commandCapture?.abort("Guest VM stopped while a command was running.")
+                commandCapture = null
                 try {
                     qmpSocket?.close()
                 } catch (failure: Exception) {
@@ -296,15 +502,19 @@ class LocalVmService : Service() {
                     val count = reader.read(buffer)
                     if (count < 0) break
                     val text = String(buffer, 0, count)
+                    val capture = synchronized(lock) { commandCapture }
                     if (logWritable) {
-                        try {
-                            log?.write(text.toByteArray(StandardCharsets.UTF_8))
-                        } catch (failure: Exception) {
-                            logWritable = false
-                            noteLogFailure("Guest serial log is incomplete", failure)
+                        if (capture == null) {
+                            try {
+                                log?.write(text.toByteArray(StandardCharsets.UTF_8))
+                            } catch (failure: Exception) {
+                                logWritable = false
+                                noteLogFailure("Guest serial log is incomplete", failure)
+                            }
                         }
                     }
-                    queueConsoleOutput(text)
+                    if (capture == null) queueConsoleOutput(text)
+                    else capture.accept(text)
                     synchronized(lock) {
                         val tracker = bootTracker ?: return
                         val observation = tracker.accept(text)
@@ -367,6 +577,21 @@ class LocalVmService : Service() {
         Log.e(TAG, message, failure)
     }
 
+    private fun recordCommandResult(result: GuestCommandResult, fileName: String) {
+        try {
+            check(logDirectory.isDirectory || logDirectory.mkdirs()) {
+                "Unable to create VM log directory."
+            }
+            File(logDirectory, fileName).writeText(
+                "Exit status: ${result.exitCode}\n" +
+                    "stdout:\n${result.stdout}\n" +
+                    "stderr:\n${result.stderr}\n"
+            )
+        } catch (failure: Exception) {
+            noteLogFailure("Unable to record guest command result", failure)
+        }
+    }
+
     private fun queueConsoleOutput(text: String) {
         synchronized(consoleLock) {
             pendingConsole.append(text)
@@ -406,12 +631,50 @@ class LocalVmService : Service() {
     }
 
     private fun guestDnsServer(): String? {
-        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val connectivity = connectivityManager
         val network = connectivity.activeNetwork ?: return null
         return connectivity.getLinkProperties(network)
             ?.dnsServers
             ?.firstOrNull { it is Inet4Address }
             ?.hostAddress
+    }
+
+    private fun slirpNetworkArguments(): String {
+        val dns = try {
+            guestDnsServer()
+        } catch (failure: Exception) {
+            Log.w(TAG, "Unable to read Android DNS servers; using QEMU's default.", failure)
+            null
+        }
+        slirpDns = dns ?: "system default"
+        return dns?.let { "user,id=net0,dns=$it" } ?: "user,id=net0"
+    }
+
+    private fun refreshNetworkDescription(
+        network: Network?,
+        capabilities: NetworkCapabilities? = network?.let(connectivityManager::getNetworkCapabilities)
+    ) {
+        if (network == null) {
+            androidNetworkDescription = "Android default network unavailable."
+            Log.w(TAG, androidNetworkDescription)
+            return
+        }
+        val transports = buildList {
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("Wi-Fi")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) add("mobile")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) add("Ethernet")
+            if (isEmpty() && capabilities != null) add("other")
+        }
+        val dns = connectivityManager.getLinkProperties(network)?.dnsServers
+            ?.filterIsInstance<Inet4Address>()
+            ?.joinToString(",") { it.hostAddress ?: "" }
+            .orEmpty()
+        androidNetworkDescription = "Android default network=${transports.joinToString("+").ifEmpty { "available" }}; " +
+            "DNS=${dns.ifEmpty { "unavailable" }}"
+        Log.i(TAG, androidNetworkDescription)
+        if (process?.isAlive == true && dns.isNotEmpty() && !dns.split(',').contains(slirpDns)) {
+            Log.w(TAG, "Android network DNS changed; restart the guest and rerun connectivity diagnostics.")
+        }
     }
 
     private fun java.io.InputStream.readUpTo(limit: Int): ByteArray {
@@ -504,6 +767,14 @@ class LocalVmService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        try {
+            connectivityManager.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+            refreshNetworkDescription(connectivityManager.activeNetwork)
+        } catch (failure: Exception) {
+            androidNetworkDescription =
+                "Unable to monitor Android connectivity: ${failure.message ?: failure.javaClass.simpleName}"
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -516,6 +787,14 @@ class LocalVmService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        if (networkCallbackRegistered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback)
+            } catch (failure: Exception) {
+                Log.w(TAG, "Unable to unregister Android network callback", failure)
+            }
+            networkCallbackRegistered = false
+        }
         synchronized(lock) {
             qmpSocket?.close()
             process?.destroy()
@@ -538,10 +817,28 @@ class LocalVmService : Service() {
         private const val MAX_VERSION_OUTPUT_BYTES = 8192
         private const val MAX_ERROR_CHARACTERS = 512
         private const val BOOT_TIMEOUT_MS = 180_000L
+        private const val COMMAND_TIMEOUT_MS = 300_000L
+        private const val INSTALL_TIMEOUT_MS = 900_000L
+        private const val INSTALL_EXPORT_TIMEOUT_MS = 180_000L
+        private const val INSTALL_OUTPUT_LIMIT = 1024 * 1024
+        private const val INSTALL_KERNEL_FILE_LIMIT = 16 * 1024 * 1024
+        private const val INSTALL_INITRAMFS_FILE_LIMIT = 32 * 1024 * 1024
+        private const val MAX_COMMAND_ERROR_CHARS = 2048
         private const val MAX_PENDING_CONSOLE = 64 * 1024
         private const val CONSOLE_UPDATE_INTERVAL_MS = 100L
-        internal const val ALPINE_KERNEL_ARGUMENTS =
-            "console=ttyAMA0,115200 modules=virtio_blk,virtio_net,virtio_mmio " +
-                "ip=dhcp modloop=/dev/vdb"
+
+        internal fun alpineKernelArguments(rootUuid: String?): String {
+            val base = "console=ttyAMA0,115200 ip=dhcp"
+            if (rootUuid == null) {
+                return "$base modules=virtio_blk,virtio_net,virtio_mmio " +
+                    "modloop=${VmProvisioner.MODLOOP_URL} " +
+                    "alpine_repo=${VmProvisioner.ALPINE_REPOSITORY_URL}"
+            }
+            require(rootUuid.matches(
+                Regex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}")
+            )) { "Installed Alpine root UUID is invalid." }
+            return "$base root=UUID=$rootUuid rootfstype=ext4 rootflags=rw " +
+                "modules=virtio_blk,virtio_net,virtio_mmio,ext4"
+        }
     }
 }

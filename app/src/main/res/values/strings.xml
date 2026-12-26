@@ -10,6 +10,10 @@
     <string name="vm_stop">Shut down VM</string>
     <string name="vm_send">Send to guest</string>
     <string name="vm_input_hint">Guest console input</string>
+    <string name="vm_command_hint">Structured guest command (e.g. apk add --no-cache curl)</string>
+    <string name="vm_execute_command">Run guest command</string>
+    <string name="vm_guest_diagnostics">Network/package check</string>
+    <string name="vm_install_persistent">Install persistent Alpine system</string>
     <string name="vm_terminal">Linux VM console output appears here.</string>
     <string name="run_all">Run all tests</string>
     <string name="copy_diagnostics">Copy all</string>

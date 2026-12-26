@@ -16,10 +16,11 @@
   executing a downloaded binary from writable app storage. CI uploads the APK
   and a corresponding-source archive containing upstream source, patches,
   dependencies, notices, and the build script.
-- `VmProvisioner` downloads the pinned Alpine 3.22.8 ARM64 netboot kernel,
-  initramfs, and module loop over HTTPS. It resumes valid range downloads,
-  checks exact byte counts and SHA-256, and creates an app-private persistent
-  raw disk.
+- `VmProvisioner` downloads the pinned Alpine 3.22.8 ARM64 netboot kernel and
+  initramfs over HTTPS. It resumes valid range downloads, checks exact byte
+  counts and SHA-256, and creates an app-private 2 GiB raw
+  disk. A legacy 512 MiB disk can grow in place without changing existing
+  bytes; unexpected disk sizes are preserved and reported.
 - `LocalVmService` starts a foreground QEMU-Henge process with `-accel henge`,
   1 vCPU, 1 GiB RAM, virtio storage/network, a serial console, and a QMP
   shutdown socket. The UI exposes provisioning status, console output/input,
@@ -38,17 +39,29 @@ can enter credentials through the serial console. A random shell-response
 challenge, not a login banner or running process, is required for ready status.
 QEMU is configured with user-mode SLIRP networking and a writable virtio raw
 disk. Guest readiness and command execution have not yet been confirmed.
-The blank disk is persistent storage, but the implementation does not yet
-format it, install a persistent root filesystem, or demonstrate application
-installation/state surviving a restart.
+The raw disk is formatted and partitioned only after the user confirms the
+installer action. Existing data is otherwise preserved. Application
+installation and package/user-data persistence across restart remain physical
+device acceptance checks.
 
 The guest kernel is an Alpine AArch64 EFI zboot image. The pinned QEMU ARM64
-direct loader contains zboot decompression support. The modloop is attached as
-the second virtio block device and the kernel command line now identifies it
-as `modloop=/dev/vdb`; this is a targeted fix for the prior configuration,
-which attached the image without naming it to Alpine's initramfs. Whether this
-resolves the reported modloop mount error remains unverified until the serial
-boot log from a physical device confirms a successful mount.
+direct loader contains zboot decompression support. Alpine's OpenRC modloop
+service resolves a URL or regular file and loop-mounts the module image; a raw
+block device such as `/dev/vdb` is not a valid modloop file. The netboot
+command line now supplies the release HTTPS modloop URL instead. This fixes
+the source-level path mismatch, but successful network retrieval and mounting
+remain unverified until the device serial log confirms them.
+
+The app now offers an explicit persistent installation action. It configures
+the signed Alpine 3.22 main/community repositories and DHCP, invokes
+`setup-disk -m sys -k virt -s 0 /dev/vda` with `BOOTLOADER=none`, and requires
+an explicit destructive confirmation in the Android UI. On success it locates
+the installed root/boot filesystems, exports the installed matching kernel
+and initramfs to app-private files, and restarts with the installed ext4 root
+UUID. The stock netboot pair is not reused for the installed root because its
+initramfs does not contain the ext4 module. This install, kernel handoff, and
+subsequent package persistence are build-implemented but have not been run on
+a physical device.
 
 Qodroid revision `4418b631946ebb11e3e6df3f8fb8f025d6abbee1` uses the
 same Henge revision with `virt,gic-version=3,its=off,virtualization=off` and

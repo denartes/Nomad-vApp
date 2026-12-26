@@ -4,16 +4,16 @@ Nomad vApp aims to run desktop applications on Android without root or companion
 applications, using reusable OS and platform layers.
 
 Nomad vApp packages QEMU-Henge as an Android ARM64 system emulator, provisions
-a pinned Alpine ARM64 kernel/initramfs and persistent guest disk, and provides
-a local serial console for guest interaction. The VM requests the Henge
-accelerator explicitly and runs inside an Android foreground service. The
-existing native feasibility probes remain available below the VM controls.
+pinned Alpine ARM64 netboot assets and a persistent guest disk, and can install
+Alpine's sys root onto that disk with explicit user confirmation. Subsequent
+boots use the installed kernel and initramfs; a structured serial command
+interface supports APK operations and guest diagnostics. The VM requests the
+Henge accelerator explicitly and runs inside an Android foreground service.
+The existing native feasibility probes remain available below the VM controls.
 
-Native compilation and runtime behavior remain unverified. The guest disk is
-created persistently but is not yet formatted as a root filesystem; therefore
-the implementation must not be treated as a completed persistent guest OS.
-No Galaxy S25 guest boot or interactive execution is claimed until physical
-testing confirms it.
+Build and device execution remain unverified. The installation, package
+persistence, networking, modloop mount, and Henge acceleration paths require
+physical-device validation; no Galaxy S25 acceptance claim is made.
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Technical investigation and blockers](docs/TECHNICAL-INVESTIGATION.md)

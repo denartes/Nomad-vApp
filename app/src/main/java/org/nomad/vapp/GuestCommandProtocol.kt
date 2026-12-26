@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 denartes
+
+package org.nomad.vapp
+
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+internal data class GuestCommandResult(
+    val stdoutBytes: ByteArray,
+    val stderrBytes: ByteArray,
+    val exitCode: Int
+) {
+    val stdout: String get() = String(stdoutBytes, Charsets.UTF_8)
+    val stderr: String get() = String(stderrBytes, Charsets.UTF_8)
+}
+
+internal object AlpineInstallCommands {
+    val installSystem = """
+        set -e
+        cat > /etc/apk/repositories <<'NOMAD_REPOSITORIES'
+        https://dl-cdn.alpinelinux.org/alpine/v3.22/main
+        https://dl-cdn.alpinelinux.org/alpine/v3.22/community
+        NOMAD_REPOSITORIES
+        apk update
+        apk add --no-cache alpine-conf
+        cat > /etc/network/interfaces <<'NOMAD_INTERFACES'
+        auto lo
+        iface lo inet loopback
+        auto eth0
+        iface eth0 inet dhcp
+        NOMAD_INTERFACES
+        grep -q '^ttyAMA0:' /etc/inittab ||
+            printf '%s\n' 'ttyAMA0::respawn:/bin/sh' >> /etc/inittab
+        rc-update add networking boot
+        ERASE_DISKS=/dev/vda BOOTLOADER=none setup-disk -m sys -k virt -s 0 /dev/vda
+    """.trimIndent()
+
+    val mountInstalledBoot = """
+        set -e
+        mkdir -p /mnt/nomad
+        rootdev=
+        for part in /dev/vda*; do
+            [ -b "${'$'}part" ] || continue
+            if mount "${'$'}part" /mnt/nomad 2>/dev/null &&
+                [ -f /mnt/nomad/etc/alpine-release ]; then
+                rootdev=${'$'}part
+                break
+            fi
+            umount /mnt/nomad 2>/dev/null || true
+        done
+        [ -n "${'$'}rootdev" ] || { echo 'Installed Alpine root partition not found' >&2; exit 1; }
+        cat > /mnt/nomad/etc/apk/repositories <<'NOMAD_REPOSITORIES'
+        https://dl-cdn.alpinelinux.org/alpine/v3.22/main
+        https://dl-cdn.alpinelinux.org/alpine/v3.22/community
+        NOMAD_REPOSITORIES
+        cat > /mnt/nomad/etc/network/interfaces <<'NOMAD_INTERFACES'
+        auto lo
+        iface lo inet loopback
+        auto eth0
+        iface eth0 inet dhcp
+        NOMAD_INTERFACES
+        grep -q '^ttyAMA0:' /mnt/nomad/etc/inittab ||
+            printf '%s\n' 'ttyAMA0::respawn:/bin/sh' >> /mnt/nomad/etc/inittab
+        mkdir -p /mnt/nomad/etc/runlevels/boot
+        ln -sf /etc/init.d/networking /mnt/nomad/etc/runlevels/boot/networking
+        boot_spec=${'$'}(awk '${'$'}2 == "/boot" { print ${'$'}1; exit }' /mnt/nomad/etc/fstab)
+        if [ -n "${'$'}boot_spec" ]; then
+            case "${'$'}boot_spec" in
+                UUID=*) bootdev=${'$'}(blkid -U "${'$'}{boot_spec#UUID=}");;
+                LABEL=*) bootdev=${'$'}(blkid -L "${'$'}{boot_spec#LABEL=}");;
+                *) bootdev=${'$'}boot_spec;;
+            esac
+            mkdir -p /mnt/nomad/boot
+            mount "${'$'}bootdev" /mnt/nomad/boot
+        fi
+        root_uuid=${'$'}(blkid -s UUID -o value "${'$'}rootdev")
+        [ -n "${'$'}root_uuid" ] || { echo 'Installed root filesystem has no UUID' >&2; exit 1; }
+        test -s /mnt/nomad/boot/vmlinuz-virt
+        test -s /mnt/nomad/boot/initramfs-virt
+        printf 'ROOT_UUID=%s\n' "${'$'}root_uuid"
+        printf 'KERNEL_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/vmlinuz-virt | tr -d ' ')"
+        printf 'INITRAMFS_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/initramfs-virt | tr -d ' ')"
+    """.trimIndent()
+}
+
+internal class GuestCommandCapture(
+    private val token: String,
+    private val maxOutputBytes: Int = DEFAULT_OUTPUT_BYTES
+) {
+    private val maxEncodedBytes = maxOutputBytes / 3 * 4 + 8
+    private val output = StringBuilder()
+    private val completed = CountDownLatch(1)
+    @Volatile private var response: GuestCommandResult? = null
+    @Volatile private var failure: RuntimeException? = null
+    private var beginSearchFrom = 0
+    private var stderrSearchFrom = 0
+    private var exitSearchFrom = 0
+    private var stdoutStart = -1
+    private var stderrStart = -1
+    private var exitIndex = -1
+
+    @Synchronized
+    fun accept(text: String): GuestCommandResult? {
+        if (completed.count == 0L) return response
+        output.append(text)
+        if (output.length > maxEncodedBytes * 2 + 1024) {
+            failure = IllegalStateException("Guest command response exceeded its output limit.")
+            completed.countDown()
+            return null
+        }
+        val beginMarker = "NOMAD_BEGIN_$token\n"
+        val stderrMarker = "NOMAD_STDERR_$token\n"
+        val exitPrefix = "NOMAD_EXIT_${token}_"
+        if (stdoutStart < 0) {
+            val begin = output.indexOf(beginMarker, beginSearchFrom)
+            if (begin < 0) {
+                beginSearchFrom = (output.length - beginMarker.length + 1).coerceAtLeast(0)
+                return null
+            }
+            stdoutStart = begin + beginMarker.length
+            stderrSearchFrom = stdoutStart
+        }
+        if (stderrStart < 0) {
+            val stderr = output.indexOf(stderrMarker, stderrSearchFrom)
+            if (stderr < 0) {
+                stderrSearchFrom = (output.length - stderrMarker.length + 1).coerceAtLeast(stdoutStart)
+                return null
+            }
+            stderrStart = stderr + stderrMarker.length
+            exitSearchFrom = stderrStart
+        }
+        if (exitIndex < 0) exitIndex = output.indexOf(exitPrefix, exitSearchFrom)
+        if (exitIndex < 0) return null
+        val exitEnd = output.indexOf('\n', exitIndex + exitPrefix.length)
+        if (exitEnd < 0) {
+            return null
+        }
+        val code = output.substring(exitIndex + exitPrefix.length, exitEnd)
+            .trimEnd('\r')
+            .toIntOrNull()
+        if (code == null) {
+            failure = IllegalStateException("Guest command returned an invalid exit status.")
+            completed.countDown()
+            return null
+        }
+        val stdout64 = output.substring(stdoutStart, stderrStart - stderrMarker.length)
+            .filterNot(Char::isWhitespace)
+        val stderr64 = output.substring(stderrStart, exitIndex).filterNot(Char::isWhitespace)
+        if (stdout64.length > maxEncodedBytes || stderr64.length > maxEncodedBytes) {
+            failure = IllegalStateException("Guest command response exceeded its output limit.")
+            completed.countDown()
+            return null
+        }
+        return try {
+            GuestCommandResult(decodeBytes(stdout64), decodeBytes(stderr64), code).also {
+                response = it
+                completed.countDown()
+            }
+        } catch (problem: RuntimeException) {
+            failure = problem
+            completed.countDown()
+            null
+        }
+    }
+
+    fun await(timeoutMs: Long): GuestCommandResult? {
+        if (!completed.await(timeoutMs, TimeUnit.MILLISECONDS)) return null
+        failure?.let { throw it }
+        return response
+    }
+
+    fun abort(reason: String) {
+        failure = IllegalStateException(reason)
+        completed.countDown()
+    }
+
+    companion object {
+        const val DEFAULT_OUTPUT_BYTES = 256 * 1024
+        const val MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+
+        fun newToken(): String = UUID.randomUUID().toString().replace("-", "")
+
+        fun shellCommand(
+            token: String,
+            command: String,
+            maxOutputBytes: Int = DEFAULT_OUTPUT_BYTES
+        ): String {
+            require(token.matches(Regex("[a-f0-9]{32}"))) { "Invalid guest command token." }
+            require(command.isNotBlank() && command.length <= MAX_COMMAND_LENGTH) {
+                "Guest command must contain 1-$MAX_COMMAND_LENGTH characters."
+            }
+            require(maxOutputBytes in 1..MAX_OUTPUT_BYTES) {
+                "Guest command output limit must be between 1 and $MAX_OUTPUT_BYTES bytes."
+            }
+            val command64 = Base64.getEncoder().encodeToString(command.toByteArray(Charsets.UTF_8))
+            return "__nomad_id='$token'; __nomad_cmd=\$(printf %s '$command64' | base64 -d); " +
+                "__nomad_out=/tmp/nomad-out-\$__nomad_id; " +
+                "__nomad_err=/tmp/nomad-err-\$__nomad_id; " +
+                "sh -c \"\$__nomad_cmd\" >\"\$__nomad_out\" 2>\"\$__nomad_err\"; " +
+                "__nomad_rc=\$?; " +
+                "printf '\\n%s_BEGIN_%s\\n' NOMAD \"\$__nomad_id\"; " +
+                "head -c $maxOutputBytes \"\$__nomad_out\" | base64 | tr -d '\\n'; " +
+                "printf '\\n%s_STDERR_%s\\n' NOMAD \"\$__nomad_id\"; " +
+                "head -c $maxOutputBytes \"\$__nomad_err\" | base64 | tr -d '\\n'; " +
+                "printf '\\n%s_EXIT_%s_%s\\n' NOMAD \"\$__nomad_id\" \"\$__nomad_rc\"; " +
+                "rm -f \"\$__nomad_out\" \"\$__nomad_err\"\n"
+        }
+
+        private const val MAX_COMMAND_LENGTH = 2048
+        private fun decodeBytes(encoded: String): ByteArray = try {
+            Base64.getDecoder().decode(encoded)
+        } catch (failure: IllegalArgumentException) {
+            throw IllegalStateException("Guest command returned malformed output.", failure)
+        }
+    }
+}
