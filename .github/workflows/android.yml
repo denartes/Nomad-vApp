@@ -27,6 +27,9 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -64,8 +67,33 @@ jobs:
       - name: Build and run tests
         shell: bash
         run: |
-          set -o pipefail
-          ./gradlew --no-daemon --stacktrace --console plain lintDebug testDebugUnitTest assembleDebug 2>&1 | tee build-diagnostics.log
+          set -uo pipefail
+          max_attempts=4
+          for attempt in $(seq 1 "$max_attempts"); do
+            attempt_log="$RUNNER_TEMP/gradle-attempt-$attempt.log"
+            : > "$attempt_log"
+            echo "Gradle build attempt $attempt/$max_attempts"
+            ./gradlew --no-daemon --stacktrace --console plain \
+              lintDebug testDebugUnitTest assembleDebug 2>&1 |
+              tee "$attempt_log" | tee -a build-diagnostics.log
+            gradle_status=${PIPESTATUS[0]}
+            if [ "$gradle_status" -eq 0 ]; then
+              exit 0
+            fi
+            if ! grep -Eiq \
+              'HTTP (429|5[0-9][0-9])|status code (429|5[0-9][0-9])|Too Many Requests|Read timed out|Connection reset|UnknownHostException|Temporary failure in name resolution|Could not resolve host|connect timed out|Connection timed out|Remote host terminated the handshake|Could not GET.*(429|5[0-9][0-9])' \
+              "$attempt_log"; then
+              echo "Gradle failed with status $gradle_status; failure is not a recognized transient repository/network error."
+              exit "$gradle_status"
+            fi
+            if [ "$attempt" -eq "$max_attempts" ]; then
+              echo "Gradle dependency resolution still fails after $max_attempts attempts."
+              exit "$gradle_status"
+            fi
+            delay=$((10 * (2 ** (attempt - 1))))
+            echo "Transient repository/network failure detected; retrying in ${delay}s."
+            sleep "$delay"
+          done
 
       - name: Verify packaged QEMU-Henge executable
         shell: bash
