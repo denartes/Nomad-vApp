@@ -46,6 +46,9 @@ class MainActivity : Activity(), LocalVmListener {
     private lateinit var vmStopButton: Button
     private lateinit var vmProvisionButton: Button
     private lateinit var vmPersistentInstallButton: Button
+    private lateinit var vmSendButton: Button
+    private lateinit var vmExecuteCommandButton: Button
+    private lateinit var vmGuestDiagnosticsButton: Button
     private var vmService: LocalVmService? = null
     private var vmBound = false
     private var vmFiles: VmProvisioner.RuntimeFiles? = null
@@ -92,6 +95,9 @@ class MainActivity : Activity(), LocalVmListener {
         vmStopButton = findViewById(R.id.vm_stop)
         vmProvisionButton = findViewById(R.id.vm_provision)
         vmPersistentInstallButton = findViewById(R.id.vm_install_persistent)
+        vmSendButton = findViewById(R.id.vm_send)
+        vmExecuteCommandButton = findViewById(R.id.vm_execute_command)
+        vmGuestDiagnosticsButton = findViewById(R.id.vm_guest_diagnostics)
 
         ProbeCatalog.all.forEach(::addProbeRow)
         runAllButton.setOnClickListener {
@@ -117,26 +123,21 @@ class MainActivity : Activity(), LocalVmListener {
         }
         vmProvisionButton.setOnClickListener { provisionGuest() }
         vmStartButton.setOnClickListener { provisionAndStartGuest() }
-        vmStopButton.setOnClickListener { vmService?.stopVm() }
-        findViewById<Button>(R.id.vm_send).setOnClickListener {
+        vmStopButton.setOnClickListener {
+            if (installingPersistentSystem) confirmCancelPersistentInstall()
+            else vmService?.stopVm()
+        }
+        vmSendButton.setOnClickListener {
             val input = vmInputView.text?.toString().orEmpty()
             vmService?.sendConsoleInput("$input\n")
             vmInputView.text?.clear()
         }
-        findViewById<Button>(R.id.vm_execute_command).setOnClickListener {
+        vmExecuteCommandButton.setOnClickListener {
             val command = vmCommandView.text?.toString().orEmpty()
             executeGuestCommand(command)
         }
-        findViewById<Button>(R.id.vm_guest_diagnostics).setOnClickListener {
-            executeGuestCommand(
-                "printf 'Network interfaces:\\n'; ip -4 addr; printf 'Routes:\\n'; ip route; " +
-                    "printf 'DNS:\\n'; cat /etc/resolv.conf; " +
-                    "wget -q -O /dev/null " +
-                    "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/APKINDEX.tar.gz; " +
-                    "printf 'HTTPS exit status: %s\\n' \"\\$?\"; " +
-                    "apk update; printf 'APK update exit status: %s\\n' \"\\$?\"; " +
-                    "printf 'Installed packages:\\n'; apk info"
-            )
+        vmGuestDiagnosticsButton.setOnClickListener {
+            executeGuestCommand(AlpineInstallCommands.networkDiagnostics)
         }
         vmPersistentInstallButton.setOnClickListener { confirmPersistentInstall() }
         findViewById<Button>(R.id.vm_export_logs).setOnClickListener {
@@ -283,7 +284,13 @@ class MainActivity : Activity(), LocalVmListener {
                 installingPersistentSystem = true
                 updateVmControls()
                 vmStatusView.text = "Installing Alpine system; this can take several minutes…"
-                service.installPersistentAlpine(files) { result ->
+                vmCommandResultView.text = ""
+                service.installPersistentAlpine(
+                    files,
+                    onProgress = { line ->
+                        runOnUiThread { appendInstallProgress(line) }
+                    }
+                ) { result ->
                     runOnUiThread {
                         installingPersistentSystem = false
                         result.fold(
@@ -291,12 +298,17 @@ class MainActivity : Activity(), LocalVmListener {
                                 restartAfterPersistentInstall = true
                                 vmStatusView.text =
                                     "Persistent Alpine installed. Restarting into the installed root…"
+                                appendInstallText("Installation completed; exporting installed boot files.\n")
                                 vmService?.stopVm()
                             },
                             onFailure = {
                                 vmStatusView.text =
-                                    "Persistent installation failed: " +
+                                    "Persistent installation failed; the guest disk may be " +
+                                        "incomplete and was not replaced. " +
                                         "${it.message ?: it.javaClass.simpleName}"
+                                appendInstallText(
+                                    "\nInstallation failed: ${it.message ?: it.javaClass.simpleName}\n"
+                                )
                             }
                         )
                         updateVmControls()
@@ -325,12 +337,50 @@ class MainActivity : Activity(), LocalVmListener {
 
     private fun updateVmControls() {
         val runningVm = vmService?.isVmActive() == true
-        vmProvisionButton.isEnabled = vmBound && vmProgressView.visibility != android.view.View.VISIBLE
-        vmStartButton.isEnabled = vmBound && !runningVm &&
+        val controlsEnabled = !installingPersistentSystem
+        vmProvisionButton.isEnabled = controlsEnabled && vmBound &&
+            vmProgressView.visibility != android.view.View.VISIBLE
+        vmStartButton.isEnabled = controlsEnabled && vmBound && !runningVm &&
             vmProgressView.visibility != android.view.View.VISIBLE
         vmStopButton.isEnabled = vmBound && runningVm
         vmPersistentInstallButton.isEnabled = vmService?.isGuestReady() == true &&
             vmFiles?.rootUuid == null && !installingPersistentSystem
+        vmInputView.isEnabled = controlsEnabled && vmService?.isConsoleAvailable() == true
+        vmSendButton.isEnabled = controlsEnabled && vmService?.isConsoleAvailable() == true
+        vmCommandView.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
+        vmExecuteCommandButton.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
+        vmGuestDiagnosticsButton.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
+    }
+
+    private fun appendInstallProgress(line: String) {
+        appendInstallText(line)
+        vmStatusView.text = "Installing persistent Alpine: ${line.trim().takeLast(160)}"
+    }
+
+    private fun appendInstallText(text: String) {
+        val previous = vmCommandResultView.text.toString()
+        val combined = previous + text
+        vmCommandResultView.text = if (combined.length > MAX_INSTALL_OUTPUT_CHARS) {
+            combined.takeLast(MAX_INSTALL_OUTPUT_CHARS)
+        } else {
+            combined
+        }
+    }
+
+    private fun confirmCancelPersistentInstall() {
+        AlertDialog.Builder(this)
+            .setTitle("Cancel Alpine installation?")
+            .setMessage(
+                "Stopping QEMU may leave the explicitly selected guest disk partially installed. " +
+                    "Nomad will not replace or reformat it automatically. You can boot the netboot " +
+                    "environment again to inspect or deliberately reinstall."
+            )
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Stop VM") { _, _ ->
+                vmService?.cancelActiveGuestCommand("Persistent installation cancelled by user.")
+                vmService?.stopVm()
+            }
+            .show()
     }
 
     override fun onVmState(state: String) {
@@ -531,5 +581,6 @@ class MainActivity : Activity(), LocalVmListener {
         private const val REQUEST_VM_LOGS = 8203
         private const val MEBIBYTE = 1024L * 1024
         private const val MAX_TERMINAL_CHARACTERS = 64 * 1024
+        private const val MAX_INSTALL_OUTPUT_CHARS = 16 * 1024
     }
 }

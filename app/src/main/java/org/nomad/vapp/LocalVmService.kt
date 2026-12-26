@@ -62,7 +62,7 @@ class LocalVmService : Service() {
     @Volatile private var logWarning: String? = null
     @Volatile private var bootTracker: VmBootTracker? = null
     @Volatile private var androidNetworkDescription = "Android network state has not been observed."
-    @Volatile private var slirpDns = "system default"
+    @Volatile private var slirpUpstreamDns = "QEMU/libslirp default"
     private val logDirectory get() = File(filesDir, "vm/logs")
     private val connectivityManager get() = getSystemService(ConnectivityManager::class.java)
     private var networkCallbackRegistered = false
@@ -84,7 +84,8 @@ class LocalVmService : Service() {
     fun emulatorLog(): File = File(logDirectory, "emulator.log")
     fun logStatus(): String = logWarning ?: "VM log capture active or complete."
     fun qmpStatus(): String = if (qmpConnected) "connected" else "not connected"
-    fun networkStatus(): String = "$androidNetworkDescription; SLIRP DNS=$slirpDns"
+    fun networkStatus(): String =
+        "$androidNetworkDescription; Guest DNS=10.0.2.3; SLIRP upstream DNS=$slirpUpstreamDns"
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -129,12 +130,31 @@ class LocalVmService : Service() {
         maxOutputBytes: Int = GuestCommandCapture.DEFAULT_OUTPUT_BYTES,
         recordResult: Boolean = true,
         resultLogName: String = "guest-command.log",
+        streamOutput: Boolean = false,
+        stopVmOnFailure: Boolean = false,
+        onProgress: (String) -> Unit = {},
         onComplete: (Result<GuestCommandResult>) -> Unit
     ) {
         val token = GuestCommandCapture.newToken()
-        val capture = GuestCommandCapture(token, maxOutputBytes)
+        val progressListener: ((String) -> Unit)? = if (streamOutput) {
+            { text ->
+                appendCommandProgress(resultLogName, text)
+                onProgress(text)
+            }
+        } else {
+            null
+        }
+        val capture = GuestCommandCapture(
+            token,
+            maxOutputBytes,
+            progressListener
+        )
         try {
-            val request = GuestCommandCapture.shellCommand(token, command, maxOutputBytes)
+            val request = if (streamOutput) {
+                GuestCommandCapture.streamingShellCommand(token, command)
+            } else {
+                GuestCommandCapture.shellCommand(token, command, maxOutputBytes)
+            }
             synchronized(lock) {
                 check(bootTracker?.phase == VmBootTracker.Phase.READY && !stopping) {
                     "Guest command execution requires a ready guest."
@@ -145,13 +165,31 @@ class LocalVmService : Service() {
             }
             Thread({
                 val result = try {
+                    if (streamOutput) beginCommandProgressLog(resultLogName)
                     sendConsoleInput(request)
                     val response = capture.await(timeoutMs)
                         ?: error("Guest command timed out after ${timeoutMs / 1000} seconds.")
-                    if (recordResult) recordCommandResult(response, resultLogName)
+                    if (recordResult) {
+                        if (streamOutput) {
+                            appendCommandProgress(
+                                resultLogName,
+                                "Installer exit status: ${response.exitCode}\n"
+                            )
+                        } else {
+                            recordCommandResult(response, resultLogName)
+                        }
+                    }
                     Result.success(response)
                 } catch (failure: Exception) {
+                    if (streamOutput) {
+                        appendCommandProgress(
+                            resultLogName,
+                            "Installer operation failed: " +
+                                "${failure.message ?: failure.javaClass.simpleName}\n"
+                        )
+                    }
                     sendConsoleInput("\u0003")
+                    if (stopVmOnFailure && !stopping) stopVm()
                     Result.failure(failure)
                 } finally {
                     synchronized(lock) {
@@ -170,6 +208,7 @@ class LocalVmService : Service() {
 
     fun installPersistentAlpine(
         files: VmProvisioner.RuntimeFiles,
+        onProgress: (String) -> Unit = {},
         onComplete: (Result<VmProvisioner.RuntimeFiles>) -> Unit
     ) {
         if (files.rootUuid != null) {
@@ -180,7 +219,10 @@ class LocalVmService : Service() {
             AlpineInstallCommands.installSystem,
             timeoutMs = INSTALL_TIMEOUT_MS,
             maxOutputBytes = INSTALL_OUTPUT_LIMIT,
-            resultLogName = "guest-install.log"
+            resultLogName = "guest-install.log",
+            streamOutput = true,
+            stopVmOnFailure = true,
+            onProgress = onProgress
         ) { installResult ->
             val install = installResult.getOrElse {
                 onComplete(Result.failure(it))
@@ -312,7 +354,14 @@ class LocalVmService : Service() {
     fun isVmActive(): Boolean = synchronized(lock) { starting || process != null }
     fun isConsoleAvailable(): Boolean = synchronized(lock) { consoleInput != null && !stopping }
     fun isGuestReady(): Boolean =
-        synchronized(lock) { bootTracker?.phase == VmBootTracker.Phase.READY && !stopping }
+        synchronized(lock) { bootTracker?.isGuestHealthy() == true && !stopping }
+
+    fun cancelActiveGuestCommand(reason: String): Boolean {
+        val capture = synchronized(lock) { commandCapture } ?: return false
+        capture.abort(reason)
+        sendConsoleInput("\u0003")
+        return true
+    }
 
     fun sendConsoleInput(text: String) {
         synchronized(lock) {
@@ -378,7 +427,7 @@ class LocalVmService : Service() {
             alpineKernelArguments(files.rootUuid),
             "-drive", "if=none,id=guestdisk,file=${files.disk.absolutePath},format=raw",
             "-device", "virtio-blk-device,drive=guestdisk",
-            "-netdev", slirpNetworkArguments(),
+            "-netdev", GuestNetworkConfiguration.STANDARD_NETDEV_ARGUMENT,
             "-device", "virtio-net-device,netdev=net0",
             "-display", "none",
             "-serial", "stdio",
@@ -404,6 +453,18 @@ class LocalVmService : Service() {
             val builder = ProcessBuilder(command)
             builder.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
             builder.environment()["QEMU_AUDIO_DRV"] = "aaudio"
+            val network = try {
+                GuestNetworkConfiguration.fromAndroidDns(guestDnsServer())
+            } catch (failure: Exception) {
+                Log.w(TAG, "Unable to read Android DNS servers; using QEMU's default.", failure)
+                GuestNetworkConfiguration.fromAndroidDns(null)
+            }
+            slirpUpstreamDns = network.upstreamDns ?: "QEMU/libslirp default"
+            if (network.upstreamDns == null) {
+                builder.environment().remove("SLIRP_DNS_SERVER")
+            } else {
+                builder.environment()["SLIRP_DNS_SERVER"] = network.upstreamDns
+            }
             diskLock = GuestDiskLock.acquire(files.disk)
             val child = synchronized(lock) {
                 if (stopping) {
@@ -504,13 +565,11 @@ class LocalVmService : Service() {
                     val text = String(buffer, 0, count)
                     val capture = synchronized(lock) { commandCapture }
                     if (logWritable) {
-                        if (capture == null) {
-                            try {
-                                log?.write(text.toByteArray(StandardCharsets.UTF_8))
-                            } catch (failure: Exception) {
-                                logWritable = false
-                                noteLogFailure("Guest serial log is incomplete", failure)
-                            }
+                        try {
+                            log?.write(text.toByteArray(StandardCharsets.UTF_8))
+                        } catch (failure: Exception) {
+                            logWritable = false
+                            noteLogFailure("Guest serial log is incomplete", failure)
                         }
                     }
                     if (capture == null) queueConsoleOutput(text)
@@ -524,7 +583,13 @@ class LocalVmService : Service() {
                                 "Guest userspace starting; if prompted, sign in on the serial console."
                             )
                             VmBootTracker.Phase.SHELL -> updateState("Guest shell starting; checking interaction.")
-                            VmBootTracker.Phase.READY -> updateState("Guest ready: serial shell handshake succeeded.")
+                            VmBootTracker.Phase.READY -> updateState(
+                                "Guest ready: Alpine PID 1, root userspace and required utilities verified."
+                            )
+                            VmBootTracker.Phase.RECOVERY -> updateState(
+                                "Guest is in Alpine recovery/emergency shell or failed health checks; " +
+                                    "installation is disabled. Export VM logs."
+                            )
                             VmBootTracker.Phase.FAILED -> updateState("Guest boot failed: kernel panic. Export VM logs.")
                             else -> Unit
                         }
@@ -592,6 +657,30 @@ class LocalVmService : Service() {
         }
     }
 
+    private fun beginCommandProgressLog(fileName: String) {
+        try {
+            check(logDirectory.isDirectory || logDirectory.mkdirs()) {
+                "Unable to create VM log directory."
+            }
+            File(logDirectory, fileName).writeText("Installer stdout/stderr:\n")
+        } catch (failure: Exception) {
+            noteLogFailure("Unable to initialize guest install log", failure)
+        }
+    }
+
+    private fun appendCommandProgress(fileName: String, text: String) {
+        try {
+            check(logDirectory.isDirectory || logDirectory.mkdirs()) {
+                "Unable to create VM log directory."
+            }
+            FileOutputStream(File(logDirectory, fileName), true).use {
+                it.write(text.toByteArray(StandardCharsets.UTF_8))
+            }
+        } catch (failure: Exception) {
+            noteLogFailure("Unable to append guest install log", failure)
+        }
+    }
+
     private fun queueConsoleOutput(text: String) {
         synchronized(consoleLock) {
             pendingConsole.append(text)
@@ -639,17 +728,6 @@ class LocalVmService : Service() {
             ?.hostAddress
     }
 
-    private fun slirpNetworkArguments(): String {
-        val dns = try {
-            guestDnsServer()
-        } catch (failure: Exception) {
-            Log.w(TAG, "Unable to read Android DNS servers; using QEMU's default.", failure)
-            null
-        }
-        slirpDns = dns ?: "system default"
-        return dns?.let { "user,id=net0,dns=$it" } ?: "user,id=net0"
-    }
-
     private fun refreshNetworkDescription(
         network: Network?,
         capabilities: NetworkCapabilities? = network?.let(connectivityManager::getNetworkCapabilities)
@@ -672,7 +750,9 @@ class LocalVmService : Service() {
         androidNetworkDescription = "Android default network=${transports.joinToString("+").ifEmpty { "available" }}; " +
             "DNS=${dns.ifEmpty { "unavailable" }}"
         Log.i(TAG, androidNetworkDescription)
-        if (process?.isAlive == true && dns.isNotEmpty() && !dns.split(',').contains(slirpDns)) {
+        if (process?.isAlive == true && dns.isNotEmpty() &&
+            !dns.split(',').contains(slirpUpstreamDns)
+        ) {
             Log.w(TAG, "Android network DNS changed; restart the guest and rerun connectivity diagnostics.")
         }
     }
@@ -820,7 +900,7 @@ class LocalVmService : Service() {
         private const val COMMAND_TIMEOUT_MS = 300_000L
         private const val INSTALL_TIMEOUT_MS = 900_000L
         private const val INSTALL_EXPORT_TIMEOUT_MS = 180_000L
-        private const val INSTALL_OUTPUT_LIMIT = 1024 * 1024
+        private const val INSTALL_OUTPUT_LIMIT = 4 * 1024 * 1024
         private const val INSTALL_KERNEL_FILE_LIMIT = 16 * 1024 * 1024
         private const val INSTALL_INITRAMFS_FILE_LIMIT = 32 * 1024 * 1024
         private const val MAX_COMMAND_ERROR_CHARS = 2048

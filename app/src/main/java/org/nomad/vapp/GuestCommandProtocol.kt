@@ -4,6 +4,7 @@
 package org.nomad.vapp
 
 import java.util.Base64
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -84,15 +85,54 @@ internal object AlpineInstallCommands {
         printf 'KERNEL_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/vmlinuz-virt | tr -d ' ')"
         printf 'INITRAMFS_BYTES=%s\n' "${'$'}(wc -c < /mnt/nomad/boot/initramfs-virt | tr -d ' ')"
     """.trimIndent()
+
+    val networkDiagnostics = """
+        printf 'DHCP interfaces:\n'
+        ip -4 addr
+        if ip -4 addr show dev eth0 | grep -q 'inet '; then
+            echo 'DHCP address: PASS'
+        else
+            echo 'DHCP address: FAIL'
+        fi
+        printf 'Routes:\n'
+        ip route
+        if ip route | grep -q '^default '; then
+            echo 'Default route: PASS'
+        else
+            echo 'Default route: FAIL'
+        fi
+        printf 'Resolver:\n'
+        cat /etc/resolv.conf
+        printf 'DNS test:\n'
+        nslookup dl-cdn.alpinelinux.org
+        printf 'DNS exit status: %s\n' "${'$'}?"
+        printf 'DNS-independent TCP test to 1.1.1.1:443:\n'
+        busybox nc -z -w 10 1.1.1.1 443
+        printf 'Raw TCP exit status: %s\n' "${'$'}?"
+        printf 'Repository host TCP 443 test:\n'
+        busybox nc -z -w 10 dl-cdn.alpinelinux.org 443
+        printf 'Repository TCP exit status: %s\n' "${'$'}?"
+        printf 'HTTPS repository test:\n'
+        wget -T 20 -O /dev/null \
+            https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/APKINDEX.tar.gz
+        printf 'HTTPS exit status: %s\n' "${'$'}?"
+        apk update
+        printf 'APK exit status: %s\n' "${'$'}?"
+        printf 'Installed packages:\n'
+        apk info
+    """.trimIndent()
 }
 
 internal class GuestCommandCapture(
     private val token: String,
-    private val maxOutputBytes: Int = DEFAULT_OUTPUT_BYTES
+    private val maxOutputBytes: Int = DEFAULT_OUTPUT_BYTES,
+    private val onProgress: ((String) -> Unit)? = null
 ) {
     private val maxEncodedBytes = maxOutputBytes / 3 * 4 + 8
     private val output = StringBuilder()
     private val completed = CountDownLatch(1)
+    private val streamedOutput = ByteArrayOutputStream()
+    private val streamedInput = StringBuilder()
     @Volatile private var response: GuestCommandResult? = null
     @Volatile private var failure: RuntimeException? = null
     private var beginSearchFrom = 0
@@ -105,6 +145,7 @@ internal class GuestCommandCapture(
     @Synchronized
     fun accept(text: String): GuestCommandResult? {
         if (completed.count == 0L) return response
+        if (onProgress != null) return acceptStreamed(text)
         output.append(text)
         if (output.length > maxEncodedBytes * 2 + 1024) {
             failure = IllegalStateException("Guest command response exceeded its output limit.")
@@ -166,6 +207,61 @@ internal class GuestCommandCapture(
         }
     }
 
+    private fun acceptStreamed(text: String): GuestCommandResult? {
+        streamedInput.append(text)
+        val progressPrefix = "NOMAD_PROGRESS_${token}_"
+        val exitPrefix = "NOMAD_STREAM_EXIT_${token}_"
+        while (true) {
+            val newline = streamedInput.indexOf("\n")
+            if (newline < 0) {
+                if (streamedInput.length > maxEncodedBytes + progressPrefix.length + 64) {
+                    failStream("Guest installer emitted an oversized progress line.")
+                }
+                return null
+            }
+            val line = streamedInput.substring(0, newline).trimEnd('\r')
+            streamedInput.delete(0, newline + 1)
+            when {
+                line.startsWith(progressPrefix) -> {
+                    val encoded = line.removePrefix(progressPrefix)
+                    val bytes = try {
+                        decodeBytes(encoded)
+                    } catch (problem: RuntimeException) {
+                        failStream(problem.message ?: "Guest installer progress was malformed.")
+                        return null
+                    }
+                    if (streamedOutput.size() + bytes.size > maxOutputBytes) {
+                        failStream("Guest installer output exceeded its limit.")
+                        return null
+                    }
+                    streamedOutput.write(bytes)
+                    streamedOutput.write('\n'.code)
+                    onProgress?.invoke(String(bytes, Charsets.UTF_8) + "\n")
+                }
+                line.startsWith(exitPrefix) -> {
+                    val code = line.removePrefix(exitPrefix).toIntOrNull()
+                    if (code == null) {
+                        failStream("Guest installer returned an invalid exit status.")
+                    } else {
+                        return GuestCommandResult(
+                            streamedOutput.toByteArray(),
+                            byteArrayOf(),
+                            code
+                        ).also {
+                            response = it
+                            completed.countDown()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun failStream(message: String) {
+        failure = IllegalStateException(message)
+        completed.countDown()
+    }
+
     fun await(timeoutMs: Long): GuestCommandResult? {
         if (!completed.await(timeoutMs, TimeUnit.MILLISECONDS)) return null
         failure?.let { throw it }
@@ -207,6 +303,24 @@ internal class GuestCommandCapture(
                 "head -c $maxOutputBytes \"\$__nomad_err\" | base64 | tr -d '\\n'; " +
                 "printf '\\n%s_EXIT_%s_%s\\n' NOMAD \"\$__nomad_id\" \"\$__nomad_rc\"; " +
                 "rm -f \"\$__nomad_out\" \"\$__nomad_err\"\n"
+        }
+
+        fun streamingShellCommand(token: String, command: String): String {
+            require(token.matches(Regex("[a-f0-9]{32}"))) { "Invalid guest command token." }
+            require(command.isNotBlank() && command.length <= MAX_COMMAND_LENGTH) {
+                "Guest command must contain 1-$MAX_COMMAND_LENGTH characters."
+            }
+            val command64 = Base64.getEncoder().encodeToString(command.toByteArray(Charsets.UTF_8))
+            return "__nomad_id='$token'; __nomad_cmd=\$(printf %s '$command64' | base64 -d); " +
+                "__nomad_status=/tmp/nomad-status-\$__nomad_id; rm -f \"\$__nomad_status\"; " +
+                "(sh -c \"\$__nomad_cmd\" 2>&1; __nomad_rc=\$?; " +
+                "printf %s \"\$__nomad_rc\" > \"\$__nomad_status\") | tr '\\r' '\\n' | " +
+                "while IFS= read -r __nomad_line || [ -n \"\$__nomad_line\" ]; do " +
+                "__nomad_encoded=\$(printf %s \"\$__nomad_line\" | base64 | tr -d '\\n'); " +
+                "printf '\\nNOMAD_PROGRESS_%s_%s\\n' \"\$__nomad_id\" \"\$__nomad_encoded\"; " +
+                "done; __nomad_rc=\$(cat \"\$__nomad_status\" 2>/dev/null || printf 125); " +
+                "printf '\\nNOMAD_STREAM_EXIT_%s_%s\\n' \"\$__nomad_id\" \"\$__nomad_rc\"; " +
+                "rm -f \"\$__nomad_status\"\n"
         }
 
         private const val MAX_COMMAND_LENGTH = 2048

@@ -31,14 +31,29 @@ The user reports that the previous APK launched QEMU-Henge and exited with
 code 0 on a stock Galaxy S25 running Android 15. Guest readiness, interactive
 commands and restart with the changes described here are not yet verified.
 
+Galaxy S25 follow-up evidence: the kernel, virtio disk/network, DHCP
+(`10.0.2.15` via `10.0.2.2`) and QMP all initialize, but Alpine reports a
+temporary APKINDEX download error, installs zero packages, cannot find
+`/sbin/init`, and enters its initramfs recovery shell. The guest was incorrectly
+marked ready and installation then stalled. The changes below correct the
+known DNS misconfiguration and make readiness depend on installed userspace;
+the serial report does not establish whether network/DNS was the only package
+failure. In the pinned Alpine mkinitfs boot script, failure to install the base
+packages leaves `/sysroot/sbin/init` absent and leads to the recovery shell;
+the `apk add` error can precede a later successful `eend` status. See the
+[mkinitfs initramfs script](https://github.com/alpinelinux/mkinitfs/blob/3.12.0/initramfs-init.in).
+
 ## Linux guest and storage
 
 Alpine netboot assets are currently the first Linux guest target. The VM boots
 the normal Alpine netboot initramfs on `ttyAMA0`. At a login prompt the user
 can enter credentials through the serial console. A random shell-response
-challenge, not a login banner or running process, is required for ready status.
-QEMU is configured with user-mode SLIRP networking and a writable virtio raw
-disk. Guest readiness and command execution have not yet been confirmed.
+challenge now runs checks for `/sbin/init`, Alpine's `alpine-base` package
+world entry, PID 1, OpenRC, `apk`, `ip` and `mount` before reporting ready.
+Emergency/recovery shell messages and failed health probes enter a non-ready
+state, so persistent installation cannot run there.
+QEMU is configured with the standard user-mode SLIRP network and a writable
+virtio raw disk.
 The raw disk is formatted and partitioned only after the user confirms the
 installer action. Existing data is otherwise preserved. Application
 installation and package/user-data persistence across restart remain physical
@@ -52,6 +67,22 @@ command line now supplies the release HTTPS modloop URL instead. This fixes
 the source-level path mismatch, but successful network retrieval and mounting
 remain unverified until the device serial log confirms them.
 
+The confirmed APKINDEX failure had a separate, concrete networking regression.
+QEMU's `user,...,dns=` parameter sets the DNS address offered inside the
+virtual network; it is not an upstream resolver setting. The changed code
+advertised Android's upstream `192.168.0.1` as the guest-side resolver and
+removed the Henge-specific `SLIRP_DNS_SERVER` setting. Android has no usable
+`/etc/resolv.conf` for libslirp's normal upstream discovery, so DNS
+translation failed. The VM now restores QEMU's standard `user,id=net0` network
+(guest DNS `10.0.2.3`) and passes Android's IPv4 DNS only through
+`SLIRP_DNS_SERVER`. See the [pinned QEMU user-network option
+documentation](https://github.com/qemu/qemu/blob/005c61c0ef6f6ae615283440b4bb7be51b2c6ddd/qemu-options.hx)
+and [Henge's Android resolver
+patch](https://github.com/mf9593/qemu-henge/blob/28d4e2906703e241d50eb184437dcea0d062da09/patches/0004-libslirp-dns-env.patch).
+The in-app network check now reports DHCP address, default route, DNS lookup,
+TCP/443, HTTPS APKINDEX retrieval, and `apk update` separately. Successful
+device connectivity after the correction remains unverified.
+
 The app now offers an explicit persistent installation action. It configures
 the signed Alpine 3.22 main/community repositories and DHCP, invokes
 `setup-disk -m sys -k virt -s 0 /dev/vda` with `BOOTLOADER=none`, and requires
@@ -62,6 +93,22 @@ UUID. The stock netboot pair is not reused for the installed root because its
 initramfs does not contain the ext4 module. This install, kernel handoff, and
 subsequent package persistence are build-implemented but have not been run on
 a physical device.
+Installation stdout/stderr is streamed to the UI and a persistent app-private
+install log. User cancellation stops the VM with an explicit warning that the
+confirmed target disk may be partially installed; provisioning never silently
+replaces or reformats it. A timed-out installer is stopped rather than allowed
+to continue modifying the disk in the background.
+
+Boot kernels and initramfs are already cached in app-private storage and
+validated against pinned sizes and SHA-256 hashes. For offline base-package
+bootstrap, Alpine supports a local APK repository, but simply caching package
+files is not sufficient: the repository index/signature, Alpine trust keys,
+and the complete version-specific dependency closure must remain authenticated
+and mutually consistent. A future implementation can package/cache a
+read-only signed repository and expose it to the initramfs, then fall back to
+the network repository only by explicit policy. This app does not yet bundle
+or stage that repository, so first boot still requires live access to Alpine's
+signed repositories.
 
 Qodroid revision `4418b631946ebb11e3e6df3f8fb8f025d6abbee1` uses the
 same Henge revision with `virt,gic-version=3,its=off,virtualization=off` and
@@ -77,6 +124,20 @@ The upstream ICC histogram
 in `accel/henge/henge-cpu.c` printed continuously without a trace guard. The
 local patch gates only that histogram on Henge's `sysreg` trace category,
 leaving errors and other diagnostics intact.
+
+The reported 115- and 303-second CPU soft lockups and RCU timer-stall warning
+are not suppressed. The pinned Henge project describes its accelerator as an
+ARM64-to-ARM64 JIT; Nomad currently uses one vCPU and QEMU's ARM timer defaults.
+The preceding DNS failure and false-ready recovery-shell path mean those
+warnings may coincide with work attempted in the wrong guest environment, but
+the available logs do not prove that is their cause or rule out a Henge
+virtual-timer/interrupt-delivery defect. The installer now streams package and
+setup output in order, and exported guest serial and emulator logs retain the
+watchdog/RCU messages. Device retesting should compare those messages with
+install progress, kernel clocksource/timer state, and whether serial output
+advances during the stall. Do not increase timeout or disable watchdogs as a
+substitute for resolving the timer behavior. See the [pinned Henge
+description](https://github.com/mf9593/qemu-henge/blob/28d4e2906703e241d50eb184437dcea0d062da09/README.md).
 
 QCOW2 backing chains and writable overlays have not been demonstrated. They
 can provide copy-on-write images, but do not by themselves implement arbitrary

@@ -41,8 +41,39 @@ class VmBootTrackerTest {
     fun shellPromptRetriesAreBoundedWithoutAssumingReadiness() {
         val tracker = VmBootTracker("test")
         repeat(3) { assertTrue(tracker.accept("\nlocalhost:~# ").sendProbe) }
-        assertFalse(tracker.accept("\nlocalhost:~# ").sendProbe)
-        assertEquals(VmBootTracker.Phase.SHELL, tracker.phase)
         assertEquals(VmBootTracker.Phase.READY, tracker.accept("\nNOMAD_VM_READY_test\n").phase)
+
+        val exhausted = VmBootTracker("other")
+        repeat(3) { assertTrue(exhausted.accept("\nlocalhost:~# ").sendProbe) }
+        assertFalse(exhausted.accept("\nlocalhost:~# ").sendProbe)
+        assertEquals(VmBootTracker.Phase.SHELL, exhausted.phase)
+    }
+
+    @Test
+    fun recoveryShellNeverBecomesReady() {
+        val tracker = VmBootTracker("test")
+        val recovery = tracker.accept(
+            "/sbin/init not found in new root\nLaunching emergency recovery shell\n" +
+                "sh: can't access tty; job control turned off\nlocalhost:~# "
+        )
+        assertEquals(VmBootTracker.Phase.RECOVERY, recovery.phase)
+        assertFalse(recovery.sendProbe)
+        assertFalse(tracker.isGuestHealthy())
+    }
+
+    @Test
+    fun readinessMarkerMustBeWholeLineAndFollowHealthProbe() {
+        val tracker = VmBootTracker("test")
+        tracker.accept("\nlocalhost:~# ")
+        assertNull(tracker.accept("prefix NOMAD_VM_READY_test suffix\n").phase)
+        assertEquals(VmBootTracker.Phase.READY, tracker.accept("\nNOMAD_VM_READY_test\r\n").phase)
+    }
+
+    @Test
+    fun failedHealthProbeLocksGuestOutOfReadyState() {
+        val tracker = VmBootTracker("test")
+        tracker.accept("\nlocalhost:~# ")
+        assertEquals(VmBootTracker.Phase.RECOVERY, tracker.accept("\nNOMAD_VM_UNHEALTHY_test\n").phase)
+        assertFalse(tracker.isGuestHealthy())
     }
 }

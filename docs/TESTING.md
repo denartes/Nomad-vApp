@@ -27,23 +27,39 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    reports guest disk capacity and available device storage. Repeat provisioning
    and confirm disk contents are unchanged; a nonempty or unexpected-size disk
    must be preserved.
-4. Start the netboot VM and wait for the serial-shell handshake. Confirm that
-   Alpine retrieves and mounts the module loop from its HTTPS URL. Use the
-   Network/package check button and record DHCP address, route, DNS resolver,
-   HTTPS exit status, package list, and any APK error output.
-5. Select **Install persistent Alpine system** and confirm the destructive
+4. Start the netboot VM and inspect the full serial log. Confirm that Alpine
+   retrieves and mounts the module loop from its HTTPS URL and that `apk update`
+   installs Alpine base userspace. If `/sbin/init not found`, an emergency
+   shell, or a failed userspace health probe appears, verify the app does not
+   report ready and the persistent-install action remains disabled. Record the
+   original APKINDEX error before retrying.
+5. Use the Network/package check button. Record the independent DHCP address,
+   default-route, DNS lookup, DNS-independent TCP to `1.1.1.1:443`, repository
+   host TCP/443, HTTPS APKINDEX, and `apk update` results, plus resolver
+   configuration and package list. Repeat on Wi-Fi and mobile data. Confirm the
+   guest sees SLIRP's `10.0.2.3` DNS while exported diagnostics identify
+   Android's upstream resolver.
+6. After normal-userspace readiness only, select **Install persistent Alpine** and confirm the destructive
    operation only on a fresh/backup-safe guest disk. Wait for installation and
-   automatic restart. Verify the status reports the installed root UUID and run
+   observe live package/setup output in the UI. Verify errors are also written
+   to `guest-install.log`. A cancellation/timeout must stop the VM, report that
+   the explicitly selected disk may be incomplete, and never silently
+   reprovision it. After successful install and automatic restart, verify the
+   status reports the installed root UUID and run
    `uname -a`, `cat /etc/os-release`, `mount`, `df -h /`, and `echo
    NOMAD_VM_ALIVE` through the structured command control.
-6. Run `apk update`, `apk add --no-cache curl`, and `curl --version`; confirm
+7. Run `apk update`, `apk add --no-cache curl`, and `curl --version`; confirm
    `apk info -v` lists the installed package. Shut down using the VM control,
    restart the app and VM, and execute `curl --version` again without reinstalling.
    Create a file under `/root`, restart, and verify its contents. Repeat the
    DHCP/DNS/HTTPS diagnostic on Wi-Fi and mobile data and after a network
    change. Confirm Android network/DNS changes appear in diagnostics; restart
    the guest after a DNS resolver change, then retest outbound HTTPS.
-7. Confirm cleanup after normal shutdown and forced termination; share APK
+8. Confirm cleanup after normal shutdown and forced termination. If CPU
+   soft-lockup or RCU timer-stall warnings recur, export logs with the install
+   progress, `dmesg` watchdog/RCU lines, `/proc/interrupts`, and
+   `/sys/devices/system/clocksource/clocksource0/current_clocksource`. Do not
+   treat a longer timeout or disabled watchdog as a fix. Share APK
    version, device build and exported VM logs. The export contains guest
    serial output and emulator stderr and may contain private guest data.
    Logs are retained for the latest run and replaced at the next start. Do not claim success until
