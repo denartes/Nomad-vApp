@@ -18,14 +18,38 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      NOMAD_DEBUG_KEYSTORE_BASE64: ${{ secrets.NOMAD_DEBUG_KEYSTORE_BASE64 }}
+      NOMAD_DEBUG_STORE_PASSWORD: ${{ secrets.NOMAD_DEBUG_STORE_PASSWORD }}
+      NOMAD_DEBUG_KEY_ALIAS: ${{ secrets.NOMAD_DEBUG_KEY_ALIAS }}
+      NOMAD_DEBUG_KEY_PASSWORD: ${{ secrets.NOMAD_DEBUG_KEY_PASSWORD }}
+      NOMAD_VERSION_CODE: ${{ github.run_number }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test Gradle retry handling
+        shell: bash
+        run: bash scripts/test-gradle-ci.sh
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Report Gradle dependency cache
+        shell: bash
+        run: |
+          cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+          if [[ -d "$cache" ]] && [[ -n "$(find "$cache" -type f -print -quit)" ]]; then
+            echo "Gradle dependency files are present in $cache."
+          else
+            echo "No cached Gradle dependency files found; a cold cache may require downloads."
+          fi
+          echo "See the setup-gradle step and job summary for cache restoration details."
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
@@ -61,25 +85,61 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Build and run tests
+      - name: Configure persistent debug APK signing identity
         shell: bash
         run: |
-          set -o pipefail
-          ./gradlew --no-daemon --stacktrace --console plain lintDebug testDebugUnitTest assembleDebug 2>&1 | tee build-diagnostics.log
+          set -euo pipefail
+          if [[ -z "$NOMAD_DEBUG_KEYSTORE_BASE64" ||
+                -z "$NOMAD_DEBUG_STORE_PASSWORD" ||
+                -z "$NOMAD_DEBUG_KEY_ALIAS" ||
+                -z "$NOMAD_DEBUG_KEY_PASSWORD" ]]; then
+            echo "Persistent debug signing secrets are unavailable; tests will run but no debug APK will be packaged."
+            exit 0
+          fi
+          keystore="$RUNNER_TEMP/nomad-debug-signing.p12"
+          printf '%s' "$NOMAD_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          echo "NOMAD_DEBUG_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          echo "NOMAD_BUILD_TIMESTAMP=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+          fingerprint="$(
+            keytool -list -v -keystore "$keystore" \
+              -storetype PKCS12 -storepass "$NOMAD_DEBUG_STORE_PASSWORD" \
+              -alias "$NOMAD_DEBUG_KEY_ALIAS" |
+              awk -F ': ' '/SHA256:/{print $2; exit}'
+          )"
+          test -n "$fingerprint"
+          echo "NOMAD_DEBUG_SIGNING_CERT_SHA256=$fingerprint" >> "$GITHUB_ENV"
+
+      - name: Build and run tests
+        shell: bash
+        run: bash scripts/gradle-ci.sh
 
       - name: Verify packaged QEMU-Henge executable
+        if: env.NOMAD_DEBUG_KEYSTORE_BASE64 != '' && env.NOMAD_DEBUG_STORE_PASSWORD != '' && env.NOMAD_DEBUG_KEY_ALIAS != '' && env.NOMAD_DEBUG_KEY_PASSWORD != ''
         shell: bash
         run: |
           shopt -s nullglob
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            echo "Android build-tools 35.0.0 apksigner is missing or not executable." >&2
+            exit 1
+          fi
           apks=(app/build/outputs/apk/debug/*.apk)
           test "${#apks[@]}" -gt 0
+          short_sha="${GITHUB_SHA:0:7}"
+          expected_fingerprint="${NOMAD_DEBUG_SIGNING_CERT_SHA256//:/}"
           for apk in "${apks[@]}"; do
             unzip -Z1 "$apk" > "$RUNNER_TEMP/nomad-apk-contents.txt"
             grep -Fx 'lib/arm64-v8a/libqemu-system-aarch64.so' "$RUNNER_TEMP/nomad-apk-contents.txt"
+            actual_fingerprint="$(
+              "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
+                sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
+            )"
+            test "${actual_fingerprint,,}" = "${expected_fingerprint,,}"
+            mv "$apk" "app/build/outputs/apk/debug/nomad-vapp-debug-${short_sha}.apk"
           done
 
       - name: Upload debug APK
-        if: success()
+        if: success() && env.NOMAD_DEBUG_KEYSTORE_BASE64 != '' && env.NOMAD_DEBUG_STORE_PASSWORD != '' && env.NOMAD_DEBUG_KEY_ALIAS != '' && env.NOMAD_DEBUG_KEY_PASSWORD != ''
         uses: actions/upload-artifact@v4
         with:
           name: nomad-vapp-debug

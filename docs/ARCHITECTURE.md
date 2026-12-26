@@ -25,12 +25,27 @@ local ARM64 Linux guest:
 1. **Execution:** a packaged ARM64 QEMU-Henge executable is started by the
    Android app without KVM. A foreground service owns the QEMU process and QMP
    shutdown socket; the guest serial console provides display output and input.
-2. **Provisioning:** the app downloads pinned Alpine kernel, initramfs and
-   module-loop assets over HTTPS, resumes partial downloads, validates exact
-   sizes and SHA-256, and creates an app-private persistent raw disk.
-3. **Linux guest:** first boot enters Alpine's single-user environment on
-   `ttyAMA0`;    QEMU user networking is enabled. VM boot and package installation still
-   require physical device validation.
+2. **Provisioning:** the app downloads pinned Alpine kernel and initramfs
+   assets over HTTPS, resumes partial downloads, validates exact sizes and
+   SHA-256, and creates an app-private 2 GiB persistent raw disk. Alpine's
+   signed modloop is retrieved through its release HTTPS URL during netboot.
+   A legacy 512 MiB disk is expanded in place without changing existing bytes;
+   disks of other unexpected sizes are preserved. A process file lock prevents
+   provisioning while QEMU owns the disk.
+3. **Linux guest:** initial netboot uses Alpine's HTTPS modloop URL and signed
+   `v3.22/main` repository. After explicit user confirmation that the guest
+   disk will be erased, the app invokes Alpine's `setup-disk` in `sys` mode,
+   with swap disabled and no bootloader. It exports the installed matching
+   kernel/initramfs to app-private files and reboots with the installed root
+   UUID, ext4, and virtio modules. Subsequent APK package, configuration, and
+   user-data writes go to the guest's persistent root filesystem.
+4. **Management and networking:** a bounded serial request/response protocol
+   returns separate stdout, stderr, and exit status. The UI exposes shell
+   commands, APK operations, and DHCP/DNS/HTTPS/package diagnostics. QEMU
+   user-mode networking provides guest DHCP/NAT and no host port forwarding by
+   default. Android default-network and DNS changes are monitored; SLIRP's DNS
+   resolver is selected at VM launch, so a resolver change currently requires
+   a guest restart. These paths require physical-device validation.
 
 Not yet implemented:
 
@@ -55,6 +70,18 @@ concurrency, disk growth, rollback, and independent application instances
 require implementation and validation. Windows installation media must be
 obtained by the user from legitimate sources; Nomad must not redistribute
 Microsoft media or bypass activation.
+
+The proposed image boundary is an immutable OS base, an OS-specific platform
+image, optional application images, and a separate writable user-data image.
+Changes should be merged into a derived image only after validating package
+dependencies and filesystem semantics for that OS; independent application
+overlays must not be assumed to compose. The current Alpine netboot initramfs
+and sys-installed guest do not implement independently managed application
+layers. The initial structured command protocol is carried over the serial
+console and bounded by response size and time; it is a transitional interface,
+not an installed guest daemon. A future agent should use a private
+virtio-serial channel with framed structured requests and responses rather
+than treating console text as a stable management protocol.
 
 The exact upstream source revisions and build inputs are pinned, but successful
 native compilation, APK packaging and target-device execution remain validation

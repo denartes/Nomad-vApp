@@ -1,9 +1,88 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 denartes
 
+import java.io.FileInputStream
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.time.Instant
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val debugSigningStorePath = providers.environmentVariable("NOMAD_DEBUG_KEYSTORE").orNull
+val debugSigningStorePassword = providers.environmentVariable("NOMAD_DEBUG_STORE_PASSWORD").orNull
+val debugSigningKeyAlias = providers.environmentVariable("NOMAD_DEBUG_KEY_ALIAS").orNull
+val debugSigningKeyPassword = providers.environmentVariable("NOMAD_DEBUG_KEY_PASSWORD").orNull
+val debugSigningConfigured = listOf(
+    debugSigningStorePath,
+    debugSigningStorePassword,
+    debugSigningKeyAlias,
+    debugSigningKeyPassword
+).all { !it.isNullOrBlank() }
+val debugSigningStore = debugSigningStorePath?.let(::file)
+val debugApkRequested = gradle.startParameter.taskNames.any {
+    it.equals("build", ignoreCase = true) ||
+        it.equals("assemble", ignoreCase = true) ||
+        it.equals("install", ignoreCase = true) ||
+        it.matches(Regex("(?i)(:app:)?(assemble|bundle|install|package).*debug.*"))
+}
+val debugSigningCertificateFingerprint = if (debugSigningConfigured && debugApkRequested) {
+    val keyStore = KeyStore.getInstance("PKCS12")
+    FileInputStream(checkNotNull(debugSigningStore)).use {
+        keyStore.load(it, checkNotNull(debugSigningStorePassword).toCharArray())
+    }
+    val certificate = keyStore.getCertificate(checkNotNull(debugSigningKeyAlias))
+        ?: throw GradleException("The configured APK signing alias has no certificate.")
+    MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+        .joinToString(":") { "%02X".format(it) }
+} else {
+    "UNAVAILABLE"
+}
+val buildCommit = providers.environmentVariable("GITHUB_SHA")
+    .orElse(providers.environmentVariable("NOMAD_GIT_SHA"))
+    .orNull?.takeIf(String::isNotBlank) ?: run {
+        val process = ProcessBuilder("git", "rev-parse", "HEAD")
+            .directory(rootProject.rootDir)
+            .start()
+        val revision = process.inputStream.bufferedReader().use { it.readText().trim() }
+        if (process.waitFor() != 0 || revision.isBlank()) {
+            throw GradleException("Unable to identify the source Git commit for this APK.")
+        }
+        revision
+    }
+val buildRunId = providers.environmentVariable("GITHUB_RUN_ID").orElse("local-no-actions-run").get()
+val buildTimestamp = providers.environmentVariable("NOMAD_BUILD_TIMESTAMP")
+    .orElse(Instant.now().toString())
+    .get()
+val buildVersionCode = providers.environmentVariable("NOMAD_VERSION_CODE")
+    .orNull?.toIntOrNull() ?: 1
+
+if (!debugSigningConfigured && debugApkRequested) {
+    throw GradleException(
+        "Debug APK packaging requires the persistent NOMAD_DEBUG signing secrets. " +
+            "See docs/DEVELOPMENT.md; refusing to use a different signing identity."
+    )
+}
+
+gradle.taskGraph.whenReady {
+    val debugApkTasksWithoutSigning = allTasks.filter {
+        it.name.matches(Regex("(?i)(package|assemble|bundle|install).*debug.*"))
+    }
+    if (!debugSigningConfigured && debugApkTasksWithoutSigning.isNotEmpty()) {
+        throw GradleException(
+            "Debug APK packaging requires the persistent NOMAD_DEBUG signing secrets. " +
+                "Refusing to produce an APK with a different signing identity."
+        )
+    }
+    if (debugSigningConfigured && debugApkTasksWithoutSigning.isNotEmpty() &&
+        debugSigningCertificateFingerprint == "UNAVAILABLE"
+    ) {
+        throw GradleException(
+            "Unable to identify the persistent debug signing certificate for this APK."
+        )
+    }
 }
 
 dependencies {
@@ -19,8 +98,16 @@ android {
         applicationId = "org.nomad.vapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = buildVersionCode
         versionName = "0.1.0"
+        buildConfigField("String", "GIT_COMMIT_SHA", "\"$buildCommit\"")
+        buildConfigField("String", "GITHUB_ACTIONS_RUN_ID", "\"$buildRunId\"")
+        buildConfigField("String", "BUILD_TIMESTAMP", "\"$buildTimestamp\"")
+        buildConfigField(
+            "String",
+            "NOMAD_DEBUG_SIGNING_CERT_SHA256",
+            "\"$debugSigningCertificateFingerprint\""
+        )
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -37,6 +124,33 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        if (debugSigningConfigured) {
+            create("nomadDebugPersistent") {
+                storeFile = debugSigningStore
+                storePassword = debugSigningStorePassword
+                keyAlias = debugSigningKeyAlias
+                keyPassword = debugSigningKeyPassword
+                storeType = "PKCS12"
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (debugSigningConfigured) {
+                signingConfig = signingConfigs.getByName("nomadDebugPersistent")
+            }
+        }
+        getByName("release") {
+            signingConfig = null
+        }
     }
 
     externalNativeBuild {

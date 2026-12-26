@@ -4,6 +4,7 @@
 package org.nomad.vapp
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -38,14 +39,22 @@ class MainActivity : Activity(), LocalVmListener {
     private lateinit var vmStatusView: TextView
     private lateinit var vmTerminalView: TextView
     private lateinit var vmInputView: EditText
+    private lateinit var vmCommandView: EditText
+    private lateinit var vmCommandResultView: TextView
     private lateinit var vmProgressView: ProgressBar
     private lateinit var vmStartButton: Button
     private lateinit var vmStopButton: Button
     private lateinit var vmProvisionButton: Button
+    private lateinit var vmPersistentInstallButton: Button
+    private lateinit var vmSendButton: Button
+    private lateinit var vmExecuteCommandButton: Button
+    private lateinit var vmGuestDiagnosticsButton: Button
     private var vmService: LocalVmService? = null
     private var vmBound = false
     private var vmFiles: VmProvisioner.RuntimeFiles? = null
     private var pendingVmStart: VmProvisioner.RuntimeFiles? = null
+    private var restartAfterPersistentInstall = false
+    private var installingPersistentSystem = false
     private val results = linkedMapOf<String, ProbeResult>()
     private val rowViews = mutableMapOf<String, Pair<Button, TextView>>()
     private var running = false
@@ -76,13 +85,20 @@ class MainActivity : Activity(), LocalVmListener {
         statusView = findViewById(R.id.run_status)
         probeList = findViewById(R.id.probe_list)
         vmStatusView = findViewById(R.id.vm_status)
+        findViewById<TextView>(R.id.build_info).text = BuildIdentification.summary()
         vmTerminalView = findViewById(R.id.vm_terminal)
         vmTerminalView.movementMethod = ScrollingMovementMethod()
         vmInputView = findViewById(R.id.vm_input)
+        vmCommandView = findViewById(R.id.vm_command)
+        vmCommandResultView = findViewById(R.id.vm_command_result)
         vmProgressView = findViewById(R.id.vm_progress)
         vmStartButton = findViewById(R.id.vm_start)
         vmStopButton = findViewById(R.id.vm_stop)
         vmProvisionButton = findViewById(R.id.vm_provision)
+        vmPersistentInstallButton = findViewById(R.id.vm_install_persistent)
+        vmSendButton = findViewById(R.id.vm_send)
+        vmExecuteCommandButton = findViewById(R.id.vm_execute_command)
+        vmGuestDiagnosticsButton = findViewById(R.id.vm_guest_diagnostics)
 
         ProbeCatalog.all.forEach(::addProbeRow)
         runAllButton.setOnClickListener {
@@ -108,12 +124,23 @@ class MainActivity : Activity(), LocalVmListener {
         }
         vmProvisionButton.setOnClickListener { provisionGuest() }
         vmStartButton.setOnClickListener { provisionAndStartGuest() }
-        vmStopButton.setOnClickListener { vmService?.stopVm() }
-        findViewById<Button>(R.id.vm_send).setOnClickListener {
+        vmStopButton.setOnClickListener {
+            if (installingPersistentSystem) confirmCancelPersistentInstall()
+            else vmService?.stopVm()
+        }
+        vmSendButton.setOnClickListener {
             val input = vmInputView.text?.toString().orEmpty()
             vmService?.sendConsoleInput("$input\n")
             vmInputView.text?.clear()
         }
+        vmExecuteCommandButton.setOnClickListener {
+            val command = vmCommandView.text?.toString().orEmpty()
+            executeGuestCommand(command)
+        }
+        vmGuestDiagnosticsButton.setOnClickListener {
+            executeGuestCommand(AlpineInstallCommands.networkDiagnostics)
+        }
+        vmPersistentInstallButton.setOnClickListener { confirmPersistentInstall() }
         findViewById<Button>(R.id.vm_export_logs).setOnClickListener {
             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -148,7 +175,17 @@ class MainActivity : Activity(), LocalVmListener {
                 vmFiles = files
                 runOnUiThread {
                     vmProgressView.visibility = android.view.View.GONE
-                    vmStatusView.text = "Alpine ARM64 runtime verified. Persistent guest disk ready."
+                    vmStatusView.text = (if (files.rootUuid == null && files.bootRecoveryReason != null) {
+                        "Temporary Alpine netboot recovery runtime verified. Guest disk: "
+                    } else if (files.rootUuid == null) {
+                        "Temporary Alpine netboot runtime verified. Guest disk: "
+                    } else {
+                        "Persistent Alpine root verified. Guest disk: "
+                    }) +
+                        "${files.disk.length() / MEBIBYTE} MiB; " +
+                        "${files.disk.parentFile?.usableSpace?.div(MEBIBYTE) ?: "unknown"} " +
+                        "MiB available on device." +
+                        (files.bootRecoveryReason?.let { "\n$it" } ?: "")
                     vmProvisionButton.isEnabled = true
                     updateVmControls()
                     if (startAfter) startGuest(files)
@@ -206,6 +243,88 @@ class MainActivity : Activity(), LocalVmListener {
         }
     }
 
+    private fun executeGuestCommand(command: String) {
+        val service = vmService
+        if (service == null) {
+            vmCommandResultView.text = "Guest command failed: VM service is unavailable."
+            return
+        }
+        vmCommandResultView.text = "Running guest command…"
+        service.executeGuestCommand(command) { result ->
+            runOnUiThread {
+                vmCommandResultView.text = result.fold(
+                    onSuccess = {
+                        "Android network: ${vmService?.networkStatus() ?: "unknown"}\n" +
+                            "Exit status: ${it.exitCode}\n" +
+                            "stdout:\n${it.stdout.ifEmpty { "<empty>" }}\n" +
+                            "stderr:\n${it.stderr.ifEmpty { "<empty>" }}"
+                    },
+                    onFailure = {
+                        "Guest command failed: ${it.message ?: it.javaClass.simpleName}"
+                    }
+                )
+                updateVmControls()
+            }
+        }
+        updateVmControls()
+    }
+
+    private fun confirmPersistentInstall() {
+        val files = vmFiles
+        val service = vmService
+        if (files == null || service == null || !service.isGuestReady() ||
+            files.rootUuid != null || installingPersistentSystem
+        ) {
+            vmStatusView.text = "Start the netboot guest and wait for readiness before installation."
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Recover or install Alpine?")
+            .setMessage(
+                "Nomad first checks the existing disk for an installed Alpine system and recovers " +
+                    "its boot files without changing guest data. Only if no installed Alpine root " +
+                    "is found will it run Alpine's sys installer, which erases /dev/vda. Packages, " +
+                    "configuration and user files then live on the persistent root filesystem."
+            )
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Recover / install") { _, _ ->
+                installingPersistentSystem = true
+                updateVmControls()
+                vmStatusView.text = "Installing Alpine system; this can take several minutes…"
+                vmCommandResultView.text = ""
+                service.installPersistentAlpine(
+                    files,
+                    onProgress = { line ->
+                        runOnUiThread { appendInstallProgress(line) }
+                    }
+                ) { result ->
+                    runOnUiThread {
+                        installingPersistentSystem = false
+                        result.fold(
+                            onSuccess = {
+                                restartAfterPersistentInstall = true
+                                vmStatusView.text =
+                                    "Persistent Alpine boot assets verified. Restarting into the persistent root…"
+                                appendInstallText("Verified persistent boot assets; restarting guest.\n")
+                                vmService?.stopVm()
+                            },
+                            onFailure = {
+                                vmStatusView.text =
+                                    "Persistent installation failed; the guest disk may be " +
+                                        "incomplete and was not replaced. " +
+                                        "${it.message ?: it.javaClass.simpleName}"
+                                appendInstallText(
+                                    "\nInstallation failed: ${it.message ?: it.javaClass.simpleName}\n"
+                                )
+                            }
+                        )
+                        updateVmControls()
+                    }
+                }
+            }
+            .show()
+    }
+
     @Deprecated("Uses the platform permission callback for Android 13 notification access.")
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -225,15 +344,63 @@ class MainActivity : Activity(), LocalVmListener {
 
     private fun updateVmControls() {
         val runningVm = vmService?.isVmActive() == true
-        vmProvisionButton.isEnabled = vmBound && vmProgressView.visibility != android.view.View.VISIBLE
-        vmStartButton.isEnabled = vmBound && !runningVm &&
+        val controlsEnabled = !installingPersistentSystem && vmService?.isGuestCommandActive() != true
+        vmProvisionButton.isEnabled = controlsEnabled && vmBound &&
+            vmProgressView.visibility != android.view.View.VISIBLE
+        vmStartButton.isEnabled = controlsEnabled && vmBound && !runningVm &&
             vmProgressView.visibility != android.view.View.VISIBLE
         vmStopButton.isEnabled = vmBound && runningVm
+        vmPersistentInstallButton.isEnabled = vmService?.isGuestReady() == true &&
+            vmFiles?.rootUuid == null && controlsEnabled
+        vmInputView.isEnabled = controlsEnabled && vmService?.isConsoleAvailable() == true
+        vmSendButton.isEnabled = controlsEnabled && vmService?.isConsoleAvailable() == true
+        vmCommandView.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
+        vmExecuteCommandButton.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
+        vmGuestDiagnosticsButton.isEnabled = controlsEnabled && vmService?.isGuestReady() == true
+    }
+
+    private fun appendInstallProgress(line: String) {
+        appendInstallText(line)
+        vmStatusView.text = "Installing persistent Alpine: ${line.trim().takeLast(160)}"
+    }
+
+    private fun appendInstallText(text: String) {
+        val previous = vmCommandResultView.text.toString()
+        val combined = previous + text
+        vmCommandResultView.text = if (combined.length > MAX_INSTALL_OUTPUT_CHARS) {
+            combined.takeLast(MAX_INSTALL_OUTPUT_CHARS)
+        } else {
+            combined
+        }
+    }
+
+    private fun confirmCancelPersistentInstall() {
+        AlertDialog.Builder(this)
+            .setTitle("Cancel Alpine installation?")
+            .setMessage(
+                "Stopping QEMU may leave the explicitly selected guest disk partially installed. " +
+                    "Nomad will not replace or reformat it automatically. You can boot the netboot " +
+                    "environment again to inspect or deliberately reinstall."
+            )
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Stop VM") { _, _ ->
+                vmService?.cancelActiveGuestCommand("Persistent installation cancelled by user.")
+                vmService?.stopVm()
+            }
+            .show()
     }
 
     override fun onVmState(state: String) {
         vmStatusView.text = state
         vmInputView.isEnabled = vmService?.isConsoleAvailable() == true
+        updateVmControls()
+        if (restartAfterPersistentInstall && state.startsWith("VM stopped")) {
+            restartAfterPersistentInstall = false
+            provisionGuest(startAfter = true)
+        }
+    }
+
+    override fun onVmCommandStateChanged() {
         updateVmControls()
     }
 
@@ -242,7 +409,10 @@ class MainActivity : Activity(), LocalVmListener {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQUEST_VM_LOGS || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
-        val status = "${vmStatusView.text}\nQMP: ${vmService?.qmpStatus() ?: "unknown"}\n" +
+        val status = "${BuildIdentification.summary()}\n\n" +
+            "${vmStatusView.text}\n" +
+            "Android network: ${vmService?.networkStatus() ?: "unknown"}\n" +
+            "QMP: ${vmService?.qmpStatus() ?: "unknown"}\n" +
             "${vmService?.logStatus() ?: "Log capture status unavailable."}\n"
         val directory = File(filesDir, "vm/logs")
         vmExecutor.execute {
@@ -254,7 +424,14 @@ class MainActivity : Activity(), LocalVmListener {
                     zip.putNextEntry(ZipEntry("status.txt"))
                     zip.write(status.toByteArray(Charsets.UTF_8))
                     zip.closeEntry()
-                    for (name in listOf("guest-serial.log", "emulator.log")) {
+                    for (name in listOf(
+                        "build-info.txt",
+                        "vm-diagnostics.log",
+                        "guest-serial.log",
+                        "emulator.log",
+                        "guest-command.log",
+                        "guest-install.log"
+                    )) {
                         val file = File(directory, name)
                         if (!file.isFile) continue
                         zip.putNextEntry(ZipEntry(name))
@@ -367,16 +544,26 @@ class MainActivity : Activity(), LocalVmListener {
 
     private fun allDiagnostics(): String = buildString {
         appendLine("Nomad vApp diagnostics")
+        appendLine(BuildIdentification.summary())
         appendLine("App version=${packageManager.getPackageInfo(packageName, 0).versionName}")
         appendLine()
         appendLine("VM execution status: ${vmStatusView.text}")
+        appendLine("Android network: ${vmService?.networkStatus() ?: "unknown"}")
         appendLine(
             "VM configuration: QEMU-Henge system emulation; Henge acceleration required; " +
                 "ARM64 Alpine guest; 1 vCPU; 1024 MiB RAM; serial console"
         )
-        appendLine("Provisioned guest disk: ${vmFiles?.disk?.absolutePath ?: "<not provisioned>"}")
+        val disk = vmFiles?.disk
+        appendLine(
+            "Provisioned guest disk: ${disk?.absolutePath ?: "<not provisioned>"}; " +
+                "capacity=${disk?.length()?.div(MEBIBYTE) ?: "unknown"} MiB; " +
+                "available=${disk?.parentFile?.usableSpace?.div(MEBIBYTE) ?: "unknown"} MiB"
+        )
+        appendLine("Persistent root UUID: ${vmFiles?.rootUuid ?: "<not installed>"}")
         appendLine("VM execution log:")
         appendLine(vmTerminalView.text)
+        appendLine("Guest command result:")
+        appendLine(vmCommandResultView.text)
         ProbeCatalog.all.forEach { spec ->
             val result = results[spec.id]
             appendLine()
@@ -409,5 +596,6 @@ class MainActivity : Activity(), LocalVmListener {
         private const val REQUEST_VM_LOGS = 8203
         private const val MEBIBYTE = 1024L * 1024
         private const val MAX_TERMINAL_CHARACTERS = 64 * 1024
+        private const val MAX_INSTALL_OUTPUT_CHARS = 16 * 1024
     }
 }
