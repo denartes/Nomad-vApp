@@ -85,6 +85,7 @@ class MainActivity : Activity(), LocalVmListener {
         statusView = findViewById(R.id.run_status)
         probeList = findViewById(R.id.probe_list)
         vmStatusView = findViewById(R.id.vm_status)
+        findViewById<TextView>(R.id.build_info).text = BuildIdentification.summary()
         vmTerminalView = findViewById(R.id.vm_terminal)
         vmTerminalView.movementMethod = ScrollingMovementMethod()
         vmInputView = findViewById(R.id.vm_input)
@@ -408,7 +409,8 @@ class MainActivity : Activity(), LocalVmListener {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQUEST_VM_LOGS || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
-        val status = "${vmStatusView.text}\n" +
+        val status = "${BuildIdentification.summary()}\n\n" +
+            "${vmStatusView.text}\n" +
             "Android network: ${vmService?.networkStatus() ?: "unknown"}\n" +
             "QMP: ${vmService?.qmpStatus() ?: "unknown"}\n" +
             "${vmService?.logStatus() ?: "Log capture status unavailable."}\n"
@@ -423,6 +425,8 @@ class MainActivity : Activity(), LocalVmListener {
                     zip.write(status.toByteArray(Charsets.UTF_8))
                     zip.closeEntry()
                     for (name in listOf(
+                        "build-info.txt",
+                        "vm-diagnostics.log",
                         "guest-serial.log",
                         "emulator.log",
                         "guest-command.log",
@@ -540,6 +544,7 @@ class MainActivity : Activity(), LocalVmListener {
 
     private fun allDiagnostics(): String = buildString {
         appendLine("Nomad vApp diagnostics")
+        appendLine(BuildIdentification.summary())
         appendLine("App version=${packageManager.getPackageInfo(packageName, 0).versionName}")
         appendLine()
         appendLine("VM execution status: ${vmStatusView.text}")

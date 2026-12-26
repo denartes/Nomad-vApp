@@ -290,12 +290,12 @@ class GuestCommandProtocolTest {
         assertTrue(tracker.probeCommand.contains("/proc/1/comm"))
         assertTrue(tracker.probeCommand.contains("/proc/1/exe"))
         assertTrue(tracker.probeCommand.contains("/proc/1/root/etc/alpine-release"))
-        assertTrue(tracker.probeCommand.contains("in apk ip mount readlink grep blkid"))
+        assertTrue(tracker.probeCommand.contains("for utility in apk ip mount readlink grep blkid"))
         val persistentProbe = VmBootTracker(
             "test",
             "00299830-11af-4280-b8d9-14f48d004dbe"
         ).probeCommand
-        assertTrue(persistentProbe.contains("blkid \"\$__nomad_dev\""))
+        assertTrue(persistentProbe.contains("blkid \"\$d\""))
         assertTrue(persistentProbe.contains("sed -n"))
         assertFalse(persistentProbe.contains("blkid -s"))
         assertFalse(persistentProbe.contains("blkid -o"))

@@ -17,6 +17,14 @@
             android:textAppearance="@android:style/TextAppearance.Material.Headline" />
 
         <TextView
+            android:id="@+id/build_info"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:paddingTop="4dp"
+            android:textIsSelectable="true" />
+
+        <TextView
             android:id="@+id/vm_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

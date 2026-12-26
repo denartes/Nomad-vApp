@@ -30,51 +30,55 @@ internal class VmBootTracker(
         private set
 
     fun isGuestHealthy(): Boolean = phase == Phase.READY
+    @Synchronized
+    fun probeAttempts(): Int = probes
+
+    @Synchronized
+    fun isAwaitingProbe(): Boolean = awaitingProbe
 
     val probeCommand: String
         get() = mutableListOf(
-            "__nomad_ok=1",
-            "__nomad_test() { __nomad_name=\$1; shift; if \"\$@\"; then " +
-                "echo \"Health check PASS: \$__nomad_name\"; else " +
-                "echo \"Health check FAIL: \$__nomad_name\"; __nomad_ok=0; fi; }",
-            "__nomad_test init test -x /sbin/init",
-            "__nomad_test alpine-root test -r /etc/alpine-release",
-            "__nomad_test alpine-base sh -c " +
-                "\"grep -Eq '^alpine-base([<>=~].*)?\\\$' /etc/apk/world\"",
-            "__nomad_test openrc test -x /sbin/openrc",
-            "__nomad_pid1=\$(readlink -f /proc/1/exe 2>/dev/null)",
-            "__nomad_init=\$(readlink -f /sbin/init 2>/dev/null)",
-            "__nomad_openrc=\$(readlink -f /sbin/openrc-init 2>/dev/null)",
-            "if [ -n \"\$__nomad_pid1\" ] && " +
-                "{ [ \"\$__nomad_pid1\" = \"\$__nomad_init\" ] || " +
-                "{ [ -x /sbin/openrc-init ] && [ \"\$__nomad_pid1\" = \"\$__nomad_openrc\" ]; }; }; " +
-                "then echo \"PASS: PID 1 executable (\$__nomad_pid1)\"; " +
-                "else echo \"FAIL: PID 1 executable (\${__nomad_pid1:-unknown}, init=\${__nomad_init:-unknown})\"; __nomad_ok=0; fi",
+            "ok=1",
+            "t() { n=\$1; shift; if \"\$@\"; then " +
+                "echo \"Health check PASS: \$n\"; else " +
+                "echo \"Health check FAIL: \$n\"; ok=0; fi; }",
+            "t init test -x /sbin/init",
+            "t alpine-root test -r /etc/alpine-release",
+            "t alpine-base sh -c \"grep -Eq '^alpine-base([<>=~].*)?\\\$' /etc/apk/world\"",
+            "t openrc test -x /sbin/openrc",
+            "p=\$(readlink -f /proc/1/exe 2>/dev/null)",
+            "i=\$(readlink -f /sbin/init 2>/dev/null)",
+            "o=\$(readlink -f /sbin/openrc-init 2>/dev/null)",
+            "if [ -n \"\$p\" ] && { [ \"\$p\" = \"\$i\" ] || " +
+                "{ [ -x /sbin/openrc-init ] && [ \"\$p\" = \"\$o\" ]; }; }; " +
+                "then echo \"PASS: PID 1 executable (\$p)\"; " +
+                "else echo \"FAIL: PID 1 executable (\${p:-unknown}, init=\${i:-unknown})\"; ok=0; fi",
             "case \"\$(cat /proc/1/comm 2>/dev/null)\" in init|openrc-init) " +
-                "echo 'PASS: PID 1 name';; *) " +
-                "echo 'FAIL: PID 1 name'; __nomad_ok=0;; esac",
-            "__nomad_test pid1-root test -r /proc/1/root/etc/alpine-release",
-            "for __nomad_utility in apk ip mount readlink grep blkid; do " +
-                "__nomad_test \"utility \$__nomad_utility\" command -v \"\$__nomad_utility\"; done"
+                "echo 'PASS: PID 1 name';; *) echo 'FAIL: PID 1 name'; ok=0;; esac",
+            "t pid1-root test -r /proc/1/root/etc/alpine-release",
+            "for utility in apk ip mount readlink grep blkid; do " +
+                "t \"utility \$utility\" command -v \"\$utility\"; done"
         ).apply {
             if (expectedRootUuid != null) {
                 add(
-                    "__nomad_dev=\$(awk '\$2==\"/\"{print \$1;exit}' /proc/mounts); " +
-                        "if __nomad_info=\$(blkid \"\$__nomad_dev\" 2>/dev/null); then " +
-                        "__nomad_uuid=\$(printf '%s\\n' \"\$__nomad_info\"|sed -n 's/.*UUID=\"\\([^\"]*\\)\".*/\\1/p'); " +
-                        "__nomad_type=\$(printf '%s\\n' \"\$__nomad_info\"|sed -n 's/.*TYPE=\"\\([^\"]*\\)\".*/\\1/p'); " +
-                        "case \"\$__nomad_dev:\$__nomad_type:\$__nomad_uuid\" in " +
+                    "d=\$(awk '\$2==\"/\"{print \$1;exit}' /proc/mounts); " +
+                        "if b=\$(blkid \"\$d\" 2>/dev/null); then " +
+                        "u=\$(printf '%s\\n' \"\$b\"|sed -n 's/.*UUID=\"\\([^\"]*\\)\".*/\\1/p'); " +
+                        "ty=\$(printf '%s\\n' \"\$b\"|sed -n 's/.*TYPE=\"\\([^\"]*\\)\".*/\\1/p'); " +
+                        "case \"\$d:\$ty:\$u\" in " +
                         "/dev/vda*:ext4:$expectedRootUuid) " +
                         "echo 'PASS: persistent ext4 root';; " +
-                        "*::*|*::*) echo 'FAIL: missing/unsupported root UUID or TYPE'; __nomad_ok=0;; " +
-                        "/dev/vda*:ext4:*) echo 'FAIL: root UUID mismatch'; __nomad_ok=0;; " +
-                        "*) echo 'FAIL: root TYPE unsupported'; __nomad_ok=0;; esac; " +
-                        "else echo 'FAIL: root blkid failed'; __nomad_ok=0; fi"
+                        "*::*|*::*) echo 'FAIL: missing/unsupported root UUID or TYPE'; ok=0;; " +
+                        "/dev/vda*:ext4:*) echo 'FAIL: root UUID mismatch'; ok=0;; " +
+                        "*) echo 'FAIL: root TYPE unsupported'; ok=0;; esac; " +
+                        "else echo 'FAIL: root blkid failed'; ok=0; fi"
                 )
             }
             add(
-                "if [ \"\$__nomad_ok\" = 1 ]; then printf '\\n%s%s\\n' 'NOMAD_VM_READY_' '$nonce'; " +
-                    "else printf '\\n%s%s\\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'; fi"
+                "if [ \"\$ok\" = 1 ]; then printf '\\n%s%s\\n' 'NOMAD_VM_READY_' '$nonce'; " +
+                    "__nomad_status=0; else printf '\\n%s%s\\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'; " +
+                    "__nomad_status=1; fi; " +
+                    "printf '\\n%s%s_%s\\n' 'NOMAD_VM_PROBE_EXIT_' '$nonce' \"\$__nomad_status\""
             )
         }.joinToString("; ", postfix = "\n")
 
@@ -105,23 +109,37 @@ internal class VmBootTracker(
             output.contains("Linux version ") -> Phase.KERNEL
             else -> null
         }
-        if (next == Phase.UNHEALTHY && probes < MAX_PROBES) {
-            probes++
-            recent.setLength(0)
-            return Observation(Phase.SHELL, true)
+        if (next == Phase.UNHEALTHY) {
+            return scheduleProbeOrFail()
         }
         if (next == null || next.ordinal <= phase.ordinal) return Observation(null)
         phase = next
         if (next == Phase.SHELL) {
-            probes++
-            awaitingProbe = true
-            recent.setLength(0)
-            return Observation(next, true)
+            return scheduleProbeOrFail()
         }
         if (next == Phase.READY || next == Phase.UNHEALTHY || next == Phase.RECOVERY) {
             awaitingProbe = false
         }
         return Observation(next)
+    }
+
+    @Synchronized
+    fun readinessProbeTimedOut(): Observation {
+        if (phase != Phase.SHELL || !awaitingProbe) return Observation(null)
+        return scheduleProbeOrFail()
+    }
+
+    private fun scheduleProbeOrFail(): Observation {
+        recent.setLength(0)
+        if (probes >= MAX_PROBES) {
+            phase = Phase.UNHEALTHY
+            awaitingProbe = false
+            return Observation(Phase.UNHEALTHY)
+        }
+        probes++
+        phase = Phase.SHELL
+        awaitingProbe = true
+        return Observation(Phase.SHELL, true)
     }
 
     private fun hasCompleteLine(text: String, value: String): Boolean =
@@ -139,6 +157,10 @@ internal class VmBootTracker(
 
     companion object {
         private const val MAX_PROBES = 3
-        private val SHELL_PROMPT = Regex("(?m)(?:^|[\\r\\n])[^\\r\\n]{0,80}[#\\$] ?$")
+        private val SHELL_PROMPT =
+            Regex(
+                "(?m)(?:^|[\\r\\n])(?:[A-Za-z0-9_.@-]+:[^\\r\\n]{0,72}[#\\$]|" +
+                    "(?:~|/|[A-Za-z0-9_.-]+(?:/[^\\r\\n ]*)?)[ \\t]*[#\\$])[ \\t]{0,4}$"
+            )
     }
 }

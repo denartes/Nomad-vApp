@@ -1,9 +1,83 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 denartes
 
+import java.io.FileInputStream
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.time.Instant
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val signingStorePath = providers.environmentVariable("NOMAD_SIGNING_KEYSTORE").orNull
+val signingStorePassword = providers.environmentVariable("NOMAD_SIGNING_STORE_PASSWORD").orNull
+val signingKeyAlias = providers.environmentVariable("NOMAD_SIGNING_KEY_ALIAS").orNull
+val signingKeyPassword = providers.environmentVariable("NOMAD_SIGNING_KEY_PASSWORD").orNull
+val signingConfigured = listOf(
+    signingStorePath,
+    signingStorePassword,
+    signingKeyAlias,
+    signingKeyPassword
+).all { !it.isNullOrBlank() }
+val signingStore = signingStorePath?.let(::file)
+val signingCertificateFingerprint = if (signingConfigured) {
+    val keyStore = KeyStore.getInstance("PKCS12")
+    FileInputStream(checkNotNull(signingStore)).use {
+        keyStore.load(it, checkNotNull(signingStorePassword).toCharArray())
+    }
+    val certificate = keyStore.getCertificate(checkNotNull(signingKeyAlias))
+        ?: throw GradleException("The configured APK signing alias has no certificate.")
+    MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+        .joinToString(":") { "%02X".format(it) }
+} else {
+    "UNAVAILABLE"
+}
+val buildCommit = providers.environmentVariable("GITHUB_SHA")
+    .orElse(providers.environmentVariable("NOMAD_GIT_SHA"))
+    .orNull?.takeIf(String::isNotBlank) ?: run {
+        val process = ProcessBuilder("git", "rev-parse", "HEAD")
+            .directory(rootProject.rootDir)
+            .start()
+        val revision = process.inputStream.bufferedReader().use { it.readText().trim() }
+        if (process.waitFor() != 0 || revision.isBlank()) {
+            throw GradleException("Unable to identify the source Git commit for this APK.")
+        }
+        revision
+    }
+val buildRunId = providers.environmentVariable("GITHUB_RUN_ID").orElse("local-no-actions-run").get()
+val buildTimestamp = providers.environmentVariable("NOMAD_BUILD_TIMESTAMP")
+    .orElse(Instant.now().toString())
+    .get()
+val buildVersionCode = providers.environmentVariable("NOMAD_VERSION_CODE")
+    .orNull?.toIntOrNull() ?: 1
+
+if (!signingConfigured && gradle.startParameter.taskNames.any {
+        it.equals("build", ignoreCase = true) ||
+            it.equals("assemble", ignoreCase = true) ||
+            it.contains("assemble", ignoreCase = true) ||
+            it.contains("bundle", ignoreCase = true) ||
+            it.contains("package", ignoreCase = true) ||
+            it.contains("install", ignoreCase = true)
+    }
+) {
+    throw GradleException(
+        "APK packaging requires the persistent Nomad signing secrets. " +
+            "See docs/DEVELOPMENT.md; refusing to use a different signing identity."
+    )
+}
+
+gradle.taskGraph.whenReady { graph ->
+    val apkTasksWithoutSigning = graph.allTasks.filter {
+        it.name.matches(Regex("(package|assemble|bundle|install)(Debug|Release)(AndroidTest)?"))
+    }
+    if (!signingConfigured && apkTasksWithoutSigning.isNotEmpty()) {
+        throw GradleException(
+            "APK packaging requires the persistent Nomad signing secrets. " +
+                "Refusing to produce an APK with a different signing identity."
+        )
+    }
 }
 
 dependencies {
@@ -19,8 +93,12 @@ android {
         applicationId = "org.nomad.vapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = buildVersionCode
         versionName = "0.1.0"
+        buildConfigField("String", "GIT_COMMIT_SHA", "\"$buildCommit\"")
+        buildConfigField("String", "GITHUB_ACTIONS_RUN_ID", "\"$buildRunId\"")
+        buildConfigField("String", "BUILD_TIMESTAMP", "\"$buildTimestamp\"")
+        buildConfigField("String", "SIGNING_CERT_SHA256", "\"$signingCertificateFingerprint\"")
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -37,6 +115,28 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        if (signingConfigured) {
+            create("nomadPersistent") {
+                storeFile = signingStore
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+                storeType = "PKCS12"
+            }
+        }
+    }
+
+    buildTypes {
+        configureEach {
+            if (signingConfigured) signingConfig = signingConfigs.getByName("nomadPersistent")
+        }
     }
 
     externalNativeBuild {

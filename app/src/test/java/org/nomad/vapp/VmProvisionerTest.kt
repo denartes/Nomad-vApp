@@ -123,6 +123,7 @@ class VmProvisionerTest {
             assertTrue(
                 LocalVmService.alpineKernelArguments(uuid).contains("root=UUID=$uuid")
             )
+            assertTrue(LocalVmService.alpineKernelArguments(uuid).contains("rootwait"))
             val tracker = VmBootTracker("test", uuid)
             assertTrue(tracker.probeCommand.length <= 2048)
             assertTrue(tracker.probeCommand.contains(uuid))

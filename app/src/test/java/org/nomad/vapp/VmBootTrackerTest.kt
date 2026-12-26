@@ -92,6 +92,69 @@ class VmBootTrackerTest {
     }
 
     @Test
+    fun serialPromptSplitAcrossChunksSchedulesReadinessProbeOnce() {
+        val tracker = VmBootTracker("chunks")
+        val filter = SerialTextFilter()
+
+        assertEquals(
+            VmBootTracker.Phase.KERNEL,
+            tracker.accept(filter.accept("Linux version 6.12\n")).phase
+        )
+        assertNull(tracker.accept(filter.accept("\u001b[32mlocalhost:~")).phase)
+        val prompt = tracker.accept(filter.accept("# "))
+
+        assertEquals(VmBootTracker.Phase.SHELL, prompt.phase)
+        assertTrue(prompt.sendProbe)
+        assertEquals(1, tracker.probeAttempts())
+        assertFalse(tracker.accept("localhost:~# ").sendProbe)
+    }
+
+    @Test
+    fun bootLogLineEndingInPromptCharacterDoesNotDispatchProbe() {
+        val tracker = VmBootTracker("not-a-prompt")
+
+        assertNull(tracker.accept("Kernel warning: value is #\n").phase)
+        assertFalse(tracker.accept("Boot warning #\n").sendProbe)
+        assertEquals(VmBootTracker.Phase.STARTING, tracker.phase)
+    }
+
+    @Test
+    fun missingProbeOutputRetriesAndEventuallyFailsClosed() {
+        val tracker = VmBootTracker("timeout")
+        assertTrue(tracker.accept("\nlocalhost:~# ").sendProbe)
+
+        val secondAttempt = tracker.readinessProbeTimedOut()
+        assertEquals(VmBootTracker.Phase.SHELL, secondAttempt.phase)
+        assertTrue(secondAttempt.sendProbe)
+        assertEquals(2, tracker.probeAttempts())
+
+        val thirdAttempt = tracker.readinessProbeTimedOut()
+        assertEquals(VmBootTracker.Phase.SHELL, thirdAttempt.phase)
+        assertTrue(thirdAttempt.sendProbe)
+        assertEquals(3, tracker.probeAttempts())
+
+        val exhausted = tracker.readinessProbeTimedOut()
+        assertEquals(VmBootTracker.Phase.UNHEALTHY, exhausted.phase)
+        assertFalse(exhausted.sendProbe)
+        assertFalse(tracker.isGuestHealthy())
+    }
+
+    @Test
+    fun newTrackerAfterFullVmRestartHasNoStaleReadinessOrProbeState() {
+        val oldTracker = VmBootTracker("old")
+        oldTracker.accept("\nlocalhost:~# ")
+        oldTracker.accept("\nNOMAD_VM_READY_old\n")
+        assertTrue(oldTracker.isGuestHealthy())
+
+        val restartedTracker = VmBootTracker("new")
+        assertEquals(VmBootTracker.Phase.STARTING, restartedTracker.phase)
+        assertEquals(0, restartedTracker.probeAttempts())
+        assertFalse(restartedTracker.isGuestHealthy())
+        assertNull(restartedTracker.accept("\nNOMAD_VM_READY_old\n").phase)
+        assertTrue(restartedTracker.accept("\nlocalhost:~# ").sendProbe)
+    }
+
+    @Test
     fun failedHealthProbeCanRecoverOnRetry() {
         val tracker = VmBootTracker("test")
         tracker.accept("\nlocalhost:~# ")
@@ -143,6 +206,7 @@ class VmBootTrackerTest {
             val healthy = run()
             assertTrue(healthy.contains("PASS: PID 1 executable"))
             assertTrue(healthy.contains("NOMAD_VM_READY_test"))
+            assertTrue(healthy.contains("NOMAD_VM_PROBE_EXIT_test_0"))
             assertFalse(healthy.contains("Health check FAIL"))
             file("/etc/apk/world").writeText("alpine-base=3.22.8-r0\n")
             assertTrue(run().contains("NOMAD_VM_READY_test"))
@@ -150,6 +214,7 @@ class VmBootTrackerTest {
             val unhealthy = run()
             assertTrue(unhealthy.contains("FAIL: PID 1 name"))
             assertTrue(unhealthy.contains("NOMAD_VM_UNHEALTHY_test"))
+            assertTrue(unhealthy.contains("NOMAD_VM_PROBE_EXIT_test_1"))
         } finally {
             root.deleteRecursively()
         }
