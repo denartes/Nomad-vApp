@@ -8,22 +8,90 @@ uploaded separately, including on failure where available.
 
 ## Persistent APK signing
 
-All CI APKs use one PKCS#12 signing identity. Before distributing an APK, create
-the key once on a trusted machine and retain a protected offline backup:
+All CI APKs use one PKCS#12 signing identity. Never replace an existing signing
+key: Android only accepts updates signed with the same identity.
 
-```sh
-keytool -genkeypair -v -keystore nomad-signing.p12 -storetype PKCS12 \
-  -alias nomad-vapp -keyalg RSA -keysize 3072 -validity 10000
-base64 -w0 nomad-signing.p12
-```
+### One-time setup from an Android phone
 
-`keytool` prompts for the store and key passwords. Add the base64 output and
-those values as GitHub Actions repository or environment secrets:
+1. Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) and
+   [Termux:API from F-Droid](https://f-droid.org/packages/com.termux.api/)
+   from the same source. Open Termux and install the tools:
 
-- `NOMAD_SIGNING_KEYSTORE_BASE64`
-- `NOMAD_SIGNING_STORE_PASSWORD`
-- `NOMAD_SIGNING_KEY_ALIAS` (for the command above, `nomad-vapp`)
-- `NOMAD_SIGNING_KEY_PASSWORD`
+   ```sh
+   pkg update && pkg install openjdk-17 coreutils gnupg termux-api
+   ```
+
+2. On the trusted phone, generate the keystore **once** in Termux's private
+   storage:
+
+   ```sh
+   umask 077
+   keytool -genkeypair -v -keystore "$HOME/nomad-signing.p12" \
+     -storetype PKCS12 -alias nomad-vapp -keyalg RSA -keysize 3072 \
+     -validity 10000
+   ```
+
+   Enter and confirm a strong password when prompted, then answer the
+   certificate identity questions and confirm the details. For PKCS#12, use the
+   same password for the key and keystore; if prompted for a key password, press
+   Enter to use the keystore password. Store it in a password manager; do not
+   put it on the command line.
+
+3. Keep the original file and create an encrypted backup with a separate
+   strong backup passphrase:
+
+   ```sh
+   export GPG_TTY="$(tty)"
+   gpg --symmetric --cipher-algo AES256 \
+     --output "$HOME/nomad-signing.p12.gpg" "$HOME/nomad-signing.p12"
+   gpg --decrypt "$HOME/nomad-signing.p12.gpg" | cmp - "$HOME/nomad-signing.p12"
+   termux-share -a send "$HOME/nomad-signing.p12.gpg"
+   ```
+
+   `cmp` prints nothing on a match. Share the encrypted backup to a storage
+   location you control independently of the phone, then retrieve and verify
+   it before removing anything. Keep the keystore and backup passwords safely
+   stored separately from the backup. Losing the key or password prevents
+   future in-place updates. Do not commit the file or place an unencrypted
+   copy in shared phone storage, source control, or an issue.
+
+4. On the phone, open
+   [the repository Actions secrets page](https://github.com/denartes/Nomad-vApp/settings/secrets/actions)
+   in a browser signed in as an administrator. If needed, enable the browser's
+   **Desktop site** option. Under **Repository secrets**, tap **New repository
+   secret** for each of the following names and values:
+
+   | Secret name | Value |
+   | --- | --- |
+   | `NOMAD_SIGNING_KEYSTORE_BASE64` | The single-line base64 keystore value from the command below |
+   | `NOMAD_SIGNING_STORE_PASSWORD` | The keystore password |
+   | `NOMAD_SIGNING_KEY_ALIAS` | `nomad-vapp` |
+   | `NOMAD_SIGNING_KEY_PASSWORD` | The same keystore password |
+
+   To copy the encoded keystore without displaying it in the terminal, run:
+
+   ```sh
+   base64 -w 0 "$HOME/nomad-signing.p12" | termux-clipboard-set
+   ```
+
+   Paste it into the `NOMAD_SIGNING_KEYSTORE_BASE64` value field and save.
+   Return to Termux and clear the clipboard immediately:
+
+   ```sh
+   printf '' | termux-clipboard-set
+   ```
+
+   The clipboard temporarily contains the private key: use only a trusted
+   device, keyboard, and browser; do not paste it in chat, logs, or a PR.
+   Add and save the other three values separately. GitHub shows secret names
+   after saving, but does not show their values again.
+
+5. On the repository **Actions** tab, run the **Android** workflow on a trusted
+   branch containing this change. Check that **Build and run tests**, **Verify
+   packaged QEMU-Henge executable**, and **Upload debug APK** succeed. Download
+   `nomad-vapp-debug` and verify that the build-information fingerprint remains
+   identical in subsequent runs. Forked pull requests do not receive repository
+   secrets; their workflows run lint and unit tests without producing an APK.
 
 Do not commit the keystore or put its contents/passwords in workflow files.
 Never regenerate the key for later builds. APK packaging fails locally when

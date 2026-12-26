@@ -68,8 +68,8 @@ if (!signingConfigured && gradle.startParameter.taskNames.any {
     )
 }
 
-gradle.taskGraph.whenReady { graph ->
-    val apkTasksWithoutSigning = graph.allTasks.filter {
+gradle.taskGraph.whenReady {
+    val apkTasksWithoutSigning = allTasks.filter {
         it.name.matches(Regex("(package|assemble|bundle|install)(Debug|Release)(AndroidTest)?"))
     }
     if (!signingConfigured && apkTasksWithoutSigning.isNotEmpty()) {
