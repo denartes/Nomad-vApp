@@ -52,6 +52,12 @@ challenge now runs checks for `/sbin/init`, Alpine's `alpine-base` package
 world entry, PID 1, OpenRC, `apk`, `ip` and `mount` before reporting ready.
 Emergency/recovery shell messages and failed health probes enter a non-ready
 state, so persistent installation cannot run there.
+On the Galaxy S25, `/sbin/init` is a symlink to `/bin/busybox`, so
+`/proc/1/exe` resolves to `/bin/busybox`, not the previously hard-coded
+`/sbin/init`; the PID 1 executable path check therefore rejected this valid
+configuration. The probe now compares resolved executable paths and reports
+each individual check, with at most three attempts. Other possible failures
+still need device logs for confirmation.
 QEMU is configured with the standard user-mode SLIRP network and a writable
 virtio raw disk.
 The raw disk is formatted and partitioned only after the user confirms the

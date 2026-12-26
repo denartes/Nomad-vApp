@@ -76,7 +76,7 @@ class GuestCommandProtocolTest {
     fun installerHealthProbeChecksBaseInitPidAndUtilities() {
         val tracker = VmBootTracker("test")
         assertTrue(tracker.probeCommand.length <= 2048)
-        assertTrue(tracker.probeCommand.contains("[ -x /sbin/init ]"))
+        assertTrue(tracker.probeCommand.contains("test -x /sbin/init"))
         assertTrue(tracker.probeCommand.contains("alpine-base"))
         assertTrue(tracker.probeCommand.contains("/proc/1/comm"))
         assertTrue(tracker.probeCommand.contains("/proc/1/exe"))

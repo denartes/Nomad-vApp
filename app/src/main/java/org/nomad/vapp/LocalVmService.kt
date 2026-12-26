@@ -491,7 +491,9 @@ class LocalVmService : Service() {
                 synchronized(lock) {
                     if (process === child && !stopping && tracker === bootTracker &&
                         tracker?.phase != VmBootTracker.Phase.READY &&
-                        tracker?.phase != VmBootTracker.Phase.FAILED
+                        tracker?.phase != VmBootTracker.Phase.FAILED &&
+                        tracker?.phase != VmBootTracker.Phase.UNHEALTHY &&
+                        tracker?.phase != VmBootTracker.Phase.RECOVERY
                     ) {
                         updateState(
                             "Guest boot timed out at ${tracker?.phase}; QEMU is still running. " +
@@ -558,6 +560,7 @@ class LocalVmService : Service() {
             openLog(serialLog()).use { log ->
               InputStreamReader(child.inputStream, StandardCharsets.UTF_8).use { reader ->
                 val buffer = CharArray(2048)
+                val serialTextFilter = SerialTextFilter()
                 var logWritable = log != null
                 while (true) {
                     val count = reader.read(buffer)
@@ -572,11 +575,12 @@ class LocalVmService : Service() {
                             noteLogFailure("Guest serial log is incomplete", failure)
                         }
                     }
-                    if (capture == null) queueConsoleOutput(text)
+                    val displayText = serialTextFilter.accept(text)
+                    if (capture == null) queueConsoleOutput(displayText)
                     else capture.accept(text)
                     synchronized(lock) {
                         val tracker = bootTracker ?: return
-                        val observation = tracker.accept(text)
+                        val observation = tracker.accept(displayText)
                         when (observation.phase) {
                             VmBootTracker.Phase.KERNEL -> updateState("Guest kernel booting.")
                             VmBootTracker.Phase.USERSPACE -> updateState(
@@ -586,8 +590,11 @@ class LocalVmService : Service() {
                             VmBootTracker.Phase.READY -> updateState(
                                 "Guest ready: Alpine PID 1, root userspace and required utilities verified."
                             )
+                            VmBootTracker.Phase.UNHEALTHY -> updateState(
+                                "Guest health checks failed after 3 attempts; see console for individual results."
+                            )
                             VmBootTracker.Phase.RECOVERY -> updateState(
-                                "Guest is in Alpine recovery/emergency shell or failed health checks; " +
+                                "Guest is in Alpine recovery/emergency shell; " +
                                     "installation is disabled. Export VM logs."
                             )
                             VmBootTracker.Phase.FAILED -> updateState("Guest boot failed: kernel panic. Export VM logs.")

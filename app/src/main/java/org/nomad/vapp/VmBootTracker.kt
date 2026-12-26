@@ -5,7 +5,7 @@ package org.nomad.vapp
 
 internal class VmBootTracker(private val nonce: String) {
     enum class Phase {
-        STARTING, KERNEL, USERSPACE, SHELL, READY, RECOVERY, FAILED, STOPPING, STOPPED
+        STARTING, KERNEL, USERSPACE, SHELL, READY, UNHEALTHY, RECOVERY, FAILED, STOPPING, STOPPED
     }
 
     data class Observation(val phase: Phase?, val sendProbe: Boolean = false)
@@ -21,35 +21,33 @@ internal class VmBootTracker(private val nonce: String) {
     fun isGuestHealthy(): Boolean = phase == Phase.READY
 
     val probeCommand: String
-        get() = """
-            __nomad_healthy=1
-            [ -x /sbin/init ] || { echo 'Health check failed: /sbin/init missing'; __nomad_healthy=0; }
-            [ -r /etc/alpine-release ] || { echo 'Health check failed: Alpine root release missing'; __nomad_healthy=0; }
-            [ -r /etc/apk/world ] && grep -qx 'alpine-base' /etc/apk/world ||
-                { echo 'Health check failed: alpine-base absent from APK world'; __nomad_healthy=0; }
-            [ -x /sbin/openrc ] || { echo 'Health check failed: OpenRC missing'; __nomad_healthy=0; }
-            __nomad_pid1=$(readlink /proc/1/exe 2>/dev/null)
-            case "${'$'}__nomad_pid1" in
-                /sbin/init|/sbin/openrc-init) ;;
-                *) echo "Health check failed: PID 1 is ${'$'}{__nomad_pid1:-unknown}"; __nomad_healthy=0 ;;
-            esac
-            __nomad_pid1_comm=$(cat /proc/1/comm 2>/dev/null)
-            case "${'$'}__nomad_pid1_comm" in
-                init|openrc-init) ;;
-                *) echo 'Health check failed: PID 1 is not Alpine init'; __nomad_healthy=0 ;;
-            esac
-            [ -r /proc/1/root/etc/alpine-release ] ||
-                { echo 'Health check failed: PID 1 root filesystem is not Alpine'; __nomad_healthy=0; }
-            for __nomad_utility in apk ip mount readlink grep; do
-                command -v "${'$'}__nomad_utility" >/dev/null ||
-                    { echo "Health check failed: ${'$'}__nomad_utility unavailable"; __nomad_healthy=0; }
-            done
-            if [ "${'$'}__nomad_healthy" = 1 ]; then
-                printf '\n%s%s\n' 'NOMAD_VM_READY_' '$nonce'
-            else
-                printf '\n%s%s\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'
-            fi
-        """.trimIndent() + "\n"
+        get() = listOf(
+            "__nomad_ok=1",
+            "__nomad_test() { __nomad_name=\$1; shift; if \"\$@\"; then " +
+                "echo \"Health check PASS: \$__nomad_name\"; else " +
+                "echo \"Health check FAIL: \$__nomad_name\"; __nomad_ok=0; fi; }",
+            "__nomad_test init test -x /sbin/init",
+            "__nomad_test alpine-root test -r /etc/alpine-release",
+            "__nomad_test alpine-base sh -c " +
+                "\"grep -Eq '^alpine-base([<>=~].*)?\\\$' /etc/apk/world\"",
+            "__nomad_test openrc test -x /sbin/openrc",
+            "__nomad_pid1=\$(readlink -f /proc/1/exe 2>/dev/null)",
+            "__nomad_init=\$(readlink -f /sbin/init 2>/dev/null)",
+            "__nomad_openrc=\$(readlink -f /sbin/openrc-init 2>/dev/null)",
+            "if [ -n \"\$__nomad_pid1\" ] && " +
+                "{ [ \"\$__nomad_pid1\" = \"\$__nomad_init\" ] || " +
+                "{ [ -x /sbin/openrc-init ] && [ \"\$__nomad_pid1\" = \"\$__nomad_openrc\" ]; }; }; " +
+                "then echo \"Health check PASS: PID 1 executable (\$__nomad_pid1)\"; " +
+                "else echo \"Health check FAIL: PID 1 executable (\${__nomad_pid1:-unknown}, init=\${__nomad_init:-unknown})\"; __nomad_ok=0; fi",
+            "case \"\$(cat /proc/1/comm 2>/dev/null)\" in init|openrc-init) " +
+                "echo 'Health check PASS: PID 1 name';; *) " +
+                "echo 'Health check FAIL: PID 1 name'; __nomad_ok=0;; esac",
+            "__nomad_test pid1-root test -r /proc/1/root/etc/alpine-release",
+            "for __nomad_utility in apk ip mount readlink grep; do " +
+                "__nomad_test \"utility \$__nomad_utility\" command -v \"\$__nomad_utility\"; done",
+            "if [ \"\$__nomad_ok\" = 1 ]; then printf '\\n%s%s\\n' 'NOMAD_VM_READY_' '$nonce'; " +
+                "else printf '\\n%s%s\\n' 'NOMAD_VM_UNHEALTHY_' '$nonce'; fi"
+        ).joinToString("; ", postfix = "\n")
 
     @Synchronized
     fun accept(text: String): Observation {
@@ -70,7 +68,7 @@ internal class VmBootTracker(private val nonce: String) {
                 output.contains("can't access tty; job control turned off") -> Phase.RECOVERY
             phase == Phase.SHELL && awaitingProbe && hasCompleteLine(output, marker) -> Phase.READY
             phase == Phase.SHELL && awaitingProbe && hasCompleteLine(output, failedMarker) ->
-                Phase.RECOVERY
+                Phase.UNHEALTHY
             SHELL_PROMPT.containsMatchIn(output) -> Phase.SHELL
             output.contains("Run /init as init process") ||
                 output.contains("Welcome to Alpine Linux") || output.contains("login:") ->
@@ -78,16 +76,10 @@ internal class VmBootTracker(private val nonce: String) {
             output.contains("Linux version ") -> Phase.KERNEL
             else -> null
         }
-        if (next == Phase.SHELL && phase == Phase.SHELL && awaitingProbe) {
-            awaitingProbe = false
-        }
-        if (next == Phase.SHELL && phase == Phase.SHELL &&
-            !awaitingProbe && probes < MAX_PROBES
-        ) {
+        if (next == Phase.UNHEALTHY && probes < MAX_PROBES) {
             probes++
-            awaitingProbe = true
             recent.setLength(0)
-            return Observation(null, true)
+            return Observation(Phase.SHELL, true)
         }
         if (next == null || next.ordinal <= phase.ordinal) return Observation(null)
         phase = next
@@ -97,12 +89,14 @@ internal class VmBootTracker(private val nonce: String) {
             recent.setLength(0)
             return Observation(next, true)
         }
-        if (next == Phase.READY || next == Phase.RECOVERY) awaitingProbe = false
+        if (next == Phase.READY || next == Phase.UNHEALTHY || next == Phase.RECOVERY) {
+            awaitingProbe = false
+        }
         return Observation(next)
     }
 
     private fun hasCompleteLine(text: String, value: String): Boolean =
-        text.lineSequence().any { it.trimEnd('\r') == value }
+        text.split('\n').dropLast(1).any { it.trimEnd('\r') == value }
 
     @Synchronized
     fun stop() {

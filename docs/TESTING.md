@@ -29,7 +29,11 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    must be preserved.
 4. Start the netboot VM and inspect the full serial log. Confirm that Alpine
    retrieves and mounts the module loop from its HTTPS URL and that `apk update`
-   installs Alpine base userspace. If `/sbin/init not found`, an emergency
+   installs Alpine base userspace. Confirm each readiness check reports PASS,
+   including PID 1 resolving to `/bin/busybox` when `/sbin/init` is a BusyBox
+   symlink; confirm the console does not show raw ANSI escape sequences. If
+   any check fails, capture the individual failure and confirm retries stop
+   after three attempts. If `/sbin/init not found`, an emergency
    shell, or a failed userspace health probe appears, verify the app does not
    report ready and the persistent-install action remains disabled. Record the
    original APKINDEX error before retrying.
