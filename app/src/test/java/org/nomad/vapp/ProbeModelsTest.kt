@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 denartes
+
 package org.nomad.vapp
 
 import org.junit.Assert.assertTrue
@@ -38,4 +41,5 @@ class ProbeModelsTest {
         assertTrue(diagnostics.contains("Standard error: <not applicable; no child process>"))
         assertTrue(diagnostics.contains("Exit status: <not applicable; no child process>"))
     }
+
 }

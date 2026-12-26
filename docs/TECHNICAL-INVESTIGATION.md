@@ -1,167 +1,123 @@
-# Technical investigation
+# QEMU-Henge implementation status
 
-## Evidence status
+## Implemented in the repository
 
-The Android app now includes the executable probes listed below. Implementing
-a probe does not mean its capability passed. **No Galaxy S25/Android 15 result
-has been supplied or confirmed**, and this document does not claim that any
-mechanism works on that device. Copy/share the installed APK diagnostics to
-record device-specific evidence.
+- `scripts/build-qemu-henge.sh` pins QEMU-Henge
+  `28d4e2906703e241d50eb184437dcea0d062da09`, QEMU
+  `005c61c0ef6f6ae615283440b4bb7be51b2c6ddd`, and hashes for its native
+  dependencies. It applies the upstream Henge patches and a minimal Android
+  Meson adjustment that skips `librt` detection on Bionic, which provides the
+  relevant APIs through libc; QEMU's upstream Bionic path uses `memfd_create`
+  when POSIX `shm_open` is unavailable. It builds an Android ARM64
+  `aarch64-softmmu` executable with `--enable-henge`; no Qodroid app, KVM,
+  root, companion process, or QEMU user-mode backend is used.
+- The Gradle pre-build task places the executable in `jniLibs/arm64-v8a`, so
+  Android extracts it with the APK-managed native libraries instead of
+  executing a downloaded binary from writable app storage. CI uploads the APK
+  and a corresponding-source archive containing upstream source, patches,
+  dependencies, notices, and the build script.
+- `VmProvisioner` downloads the pinned Alpine 3.22.8 ARM64 netboot kernel,
+  initramfs, and module loop over HTTPS. It resumes valid range downloads,
+  checks exact byte counts and SHA-256, and creates an app-private persistent
+  raw disk.
+- `LocalVmService` starts a foreground QEMU-Henge process with `-accel henge`,
+  1 vCPU, 1 GiB RAM, virtio storage/network, a serial console, and a QMP
+  shutdown socket. The UI exposes provisioning status, console output/input,
+  start, and controlled shutdown. If the guest does not shut down, QEMU is
+  terminated and then forcibly reaped.
 
-- **Documented/upstream evidence:** Android-target executable restrictions and
-  Termux/PRoot behavior summarized below, with upstream references.
-- **Hypotheses to measure:** the impact of target SDK 35, Samsung SELinux and
-  filesystem mount policies, child tracing, executable mappings and the
-  Android linker on these exact probes.
-- **Implemented:** environment inspection, JNI call, packaged Android PIE,
-  writable-directory execution, executable mappings, child ptrace,
-  freestanding static Linux ELF, glibc dynamic Linux ELF and loader experiments.
-- **Physical validation:** every outcome above, including errno, still requires
-  a developer-run test on the target. No result has been supplied.
+The user reports that the previous APK launched QEMU-Henge and exited with
+code 0 on a stock Galaxy S25 running Android 15. Guest readiness, interactive
+commands and restart with the changes described here are not yet verified.
 
-The official Android developer documentation was unavailable from the initial
-investigation environment; the Android 10 restriction below is corroborated by
-the upstream Termux issue rather than independently confirmed against that page.
+## Linux guest and storage
 
-## Implemented diagnostics
+Alpine netboot assets are currently the first Linux guest target. The VM boots
+the normal Alpine netboot initramfs on `ttyAMA0`. At a login prompt the user
+can enter credentials through the serial console. A random shell-response
+challenge, not a login banner or running process, is required for ready status.
+QEMU is configured with user-mode SLIRP networking and a writable virtio raw
+disk. Guest readiness and command execution have not yet been confirmed.
+The blank disk is persistent storage, but the implementation does not yet
+format it, install a persistent root filesystem, or demonstrate application
+installation/state surviving a restart.
 
-Each test has an independent UI control and Run All continues after failures.
-Outputs include identifiers, mechanism, paths, syscall results, errno, captured
-stdout/stderr and child exit/signal/timeout where applicable. Test duration
-and five-second child execution limits are reported. The UI supports copy,
-Android share and clear. Results are ephemeral and export as text.
+The guest kernel is an Alpine AArch64 EFI zboot image. The pinned QEMU ARM64
+direct loader contains zboot decompression support, but actual guest boot and
+modloop discovery still require device verification.
 
-The environment test reads Android build/API and target SDK, manufacturer/model,
-supported ABIs, kernel release, UID, SELinux context when accessible, app
-directories, selected `/proc/self/status` fields, and most-specific
-`/proc/self/mountinfo` rows for app directories.
+Qodroid revision `4418b631946ebb11e3e6df3f8fb8f025d6abbee1` uses the
+same Henge revision with `virt,gic-version=3,its=off,virtualization=off` and
+defaults to `cortex-a53`. Nomad uses those settings and temporarily uses one
+vCPU to isolate SMP; Qodroid's kernel, initrd and root filesystem are different.
+Qodroid passes an explicit UTC RTC with a configurable host/VM clock; Nomad
+currently uses QEMU's RTC and ARM timer defaults. Qodroid's own Alpine
+command line includes Podroid-specific settings and disables mitigations;
+Nomad uses the stock netboot DHCP and virtio-module parameters instead and
+does not disable those mitigations. The effect of these differences on this
+guest has not been tested. This alignment does not establish that Alpine boots.
+The upstream ICC histogram
+in `accel/henge/henge-cpu.c` printed continuously without a trace guard. The
+local patch gates only that histogram on Henge's `sysreg` trace category,
+leaving errors and other diagnostics intact.
 
-JNI is an in-process deterministic native call. APK-executable and writable
-directory probes run a small Android PIE in a forked child. Files/cache/code
-cache copies receive owner rwx permissions before `execve`; there is no attempt
-to move files to alternate executable locations. The exact `chmod(0700)` result
-and errno are recorded before execution. Native calls run in a private
-same-UID Android service process; child execution is additionally isolated and
-bounded. The runner reports `execve`
-errno through a close-on-exec error pipe and drains bounded stdout/stderr
-concurrently, killing/reaping timed-out child process groups.
+QCOW2 backing chains and writable overlays have not been demonstrated. They
+can provide copy-on-write images, but do not by themselves implement arbitrary
+composable OS/platform/application layers. Still required are tests for
+immutable base images, derived platform and application images, separate
+persistent user data, backing-image reuse, independent instances, dependency
+conflicts, disk growth, consistency, concurrent access, updates, and rollback
+without changing the base.
 
-The memory test separately reports anonymous RX `mmap`, RW-to-RX `mprotect`,
-file-backed RX mapping, and memfd-backed RX mapping, with controlled ARM64 code
-returning 42. No simultaneous writable+executable mapping is requested. The
-ptrace test forks only its own child, performs `PTRACE_TRACEME`, waits for stop,
-reads and modifies ARM64 registers, uses `PTRACE_SYSCALL` to observe `getpid`,
-then resumes/reaps the child with bounded waits. These tests are experiments,
-not isolation.
+## Display, input, OS support
 
-Linux controls are built in CI from repository-owned source with pinned
-toolchain package versions. The static executable is freestanding ARM64 Linux
-syscall code without Bionic or glibc. The dynamic control is ARM64 glibc and
-requests `/lib/ld-linux-aarch64.so.1`. Checksums are packaged and verified
-before execution. The app separately tries the PT_INTERP path if present and
-an explicit `/system/bin/linker64` experiment. It does not bundle a glibc
-loader, PRoot, QEMU or another ELF loader; those controls report unsupported
-rather than claiming execution.
+The initial output and input surface is the guest serial console rendered in an
+Android activity. This is not graphical display integration. There is no
+guest-window discovery, framebuffer presentation, pointer/touch mapping,
+clipboard, Android launcher shortcut, or DeX integration yet. The intended
+next display step is to use QEMU-Henge's Android display path or a local
+authenticated display transport with Android-owned surfaces; window lifecycle
+and input mapping need to be designed and tested before advertising individual
+application windows.
 
-## Execution and packaging: blocking decision
+No Windows image, firmware, guest drivers, or provisioning path is included.
+Windows 11 ARM64 compatibility remains untested. Any later installation media
+must be obtained by the user; Nomad must neither distribute Microsoft media nor
+bypass activation.
 
-- **Candidate:** ARM64 Linux userspace on the Android kernel, with a
-  Termux-compatible PRoot build for path translation. Native ARM64 guests do not
-  inherently need CPU translation. PRoot intercepts syscalls using `ptrace`;
-  it does not provide a kernel, real root, or security isolation.
-  [PRoot manual](https://github.com/termux/proot/blob/master/doc/proot/manual.txt),
-  [PRoot-Distro architecture and limitations](https://github.com/termux/proot-distro/blob/master/README.md).
-- **Evidence and blocker:** [Termux issue #1072](https://github.com/termux/termux-app/issues/1072)
-  documents the Android 10+ restriction on `execve` of executables in writable
-  app data for apps targeting API 29 or later. Its discussion describes an
-  APK/system-managed native-library packaging approach, not evidence that
-  arbitrary downloaded Debian executables work. The
-  [Termux configuration](https://github.com/termux/termux-app/blob/master/gradle.properties)
-  targets API 28. Its success cannot establish API 35 compatibility. SELinux,
-  linker namespaces, executable mappings and the glibc ELF interpreter and
-  shared libraries must also be verified for the exact packaging approach.
-  PRoot path rewriting alone does not demonstrate that these restrictions are
-  satisfied. Android's sandbox and SELinux remain enabled.
-- **Alternatives:** investigate bundling signed, preselected native binaries in
-  APK-managed native-library locations and a compatible loader, including their
-  libraries and process creation. This may limit dynamic installation and is
-  not yet shown to execute unmodified Debian binaries. A different, legitimate
-  userspace runtime may be evaluated with the same constraints. API 28 targeting,
-  root, ADB, undocumented writable executable paths and an external app are not
-  acceptable substitutes.
-- **Device gate:** on stock S25/API 35 with target SDK 35, test `ptrace` of a
-  child, executable mappings and a packaged native executable, then separately
-  demonstrate an unmodified dynamically linked ARM64 Linux executable and
-  child process. Record exact APK, device/build, paths, errors, SELinux denials
-  if available without elevated access, output and exit status. Failure is a
-  blocker, not evidence of compatibility. PRoot's tracing overhead and Android
-  process management, including [phantom-process restrictions](https://github.com/termux/termux-app#termux-app),
-  require measurement. No PRoot binary is included here.
+## Platform validation and known gaps
 
-## Root filesystem and application data
+The project targets Android API 35 and packages the executable as an ARM64
+native library. The execution service requires `-accel henge`; it deliberately
+does not fall back to TCG, Cortex, PRoot, or QEMU user-mode. If Henge cannot
+initialize on a device without KVM, startup should fail visibly rather than
+claiming a running VM. The reported device launch did not establish guest
+readiness or validate the current changes.
 
-- **Candidate:** Debian ARM64 for its established packages, provided execution
-  and dependency licensing prove compatible. Alpine/musl is an alternative, but
-  does not remove Android execution restrictions. No distribution or asset is
-  selected or downloaded yet.
-- **Provisioning design to validate:** store versioned OS data in private
-  storage, with separate per-application data. Pin a trusted manifest/digest in
-  the APK or verify a signed manifest against a pinned key; a digest downloaded
-  from the same untrusted source alone is not authentication. Verify before
-  extraction, enforce size limits and reject traversal, escaping links, special
-  files and unsafe archive entries. Stage and atomically promote only complete
-  installations; preserve the previous version on failure. Plan updates,
-  rollback, disk-space checks and cleanup before shipping.
-- **Limitations and device gate:** Android filesystems, symlinks, permissions,
-  case sensitivity, root ownership and absent privileged mounts may not match a
-  Debian installation. Verify extraction, restart persistence, recovery from
-  interrupted installation and app-data separation on the target. These steps
-  do not solve the execution blocker.
+Still required before claiming the Linux VM proof of concept:
 
-## Embedded graphics and input
+1. Successful reproducible native compilation and APK packaging in CI.
+2. A valid kernel/firmware boot path, persistent guest root/data use, and
+   verified guest communication.
+3. Device evidence for actual Henge accelerator initialization, guest boot,
+   console input/output, network access, guest CPU/memory configuration,
+   shutdown, disk persistence, and subsequent restart.
+4. Build/runtime version, boot-stage, guest identity, resource-use, disk-chain,
+   QMP communication, process cleanup, and execution-log diagnostics.
+5. Functional guest graphical output/input and separate feature feasibility
+   for Windows ARM64.
 
-- **Candidate:** adapt an embedded local X11 server, subject to execution and
-  licensing gates. [Termux:X11](https://github.com/termux/termux-x11) is an
-  NDK-built X server, but upstream distributes an Android app and a companion
-  package; merely depending on those installed apps violates this project's
-  constraints. Its [source and submodules](https://github.com/termux/termux-x11/blob/master/.gitmodules)
-  must be audited and integrated into this APK before reuse can be claimed.
-  Sharing PRoot `/tmp` and `DISPLAY`, as upstream documents, is not proof of
-  integration or socket security here.
-- **Rendering and input:** investigate its native renderer and Android view
-  integration for an activity-owned Surface/SurfaceView. Translate touch,
-  mouse buttons, motion, scrolling and physical key events; investigate Android
-  input methods and text composition separately. Do not expose unauthenticated
-  TCP listeners; use a private local transport and verify its access controls.
-- **Alternatives:** evaluate a Wayland compositor or private local remote-display
-  protocol only if embedded X11 is blocked; do not silently substitute VNC.
-  X11 and GTK dependencies, performance and display lifecycle remain unverified.
-- **Device gate:** launch a single unmodified Mousepad process without a desktop
-  environment; test display recreation, rotation, touch, mouse, hardware and
-  software keyboards, termination and relaunch. No graphical execution exists yet.
+Do not treat packaged version strings, a successful `--version`, artifact
+existence, or CI compilation as evidence that Henge acceleration or a guest
+works on an Android device.
 
-## Lifecycle and security
+## Licensing and source distribution
 
-An eventual runtime must capture stdout, stderr and exit status without blocking
-on full pipes, stop the entire process tree, handle activity and process death,
-and report errors rather than success. Measure background/foreground behavior
-on Android 15; no reliable lifecycle implementation is established yet.
-
-Desktop programs run with the app's Android privileges and can access its
-private runtime and user data. PRoot does not isolate a malicious program from
-those files or from other programs under the same UID. Request only necessary
-permissions, treat application packages as untrusted code, and do not claim a
-security sandbox. Any network or filesystem sharing requires explicit design.
-
-## Licensing
-
-[Termux PRoot package metadata](https://github.com/termux/termux-packages/blob/master/packages/proot/build.sh)
-identifies GPL-2.0; [Termux:X11](https://github.com/termux/termux-x11/blob/master/LICENSE)
-is GPL-3.0. Termux app and PRoot-Distro also have GPL terms; their dependencies,
-Debian packages, Xorg, GTK and Mousepad require individual review. Apache 2.0
-project code can be used in a GPLv3 combined distribution subject to GPLv3
-requirements; compatibility with GPLv2-only components depends on the actual
-linking and distribution arrangement and needs review. Before incorporation,
-pin exact source versions, preserve notices, verify all licence versions and
-exceptions, and provide corresponding source and any required build/install
-information. No such runtime components are currently incorporated.
+Nomad vApp project code is GPL-2.0-only. QEMU-Henge and the pinned QEMU are
+GPL-2.0; the pinned dependency inventory includes libslirp (BSD-3-Clause),
+GLib (LGPL-2.1-or-later), PCRE2 (BSD-3-Clause), libffi (MIT), and Pixman (MIT).
+Their source archives preserve upstream license texts and notices. The
+workflow's corresponding-source artifact is intended to accompany the APK;
+distribution must retain the APK's exact source archive, build scripts, and
+dependency notices. Gradle wrapper files retain their separate Apache-2.0
+notices. See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).

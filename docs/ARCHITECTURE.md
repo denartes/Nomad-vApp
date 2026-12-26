@@ -2,51 +2,62 @@
 
 ## Current implementation
 
-The Android activity runs independent, bounded feasibility probes off the UI
-thread and displays each as not tested, running, passed, failed or unsupported.
-It provides Run All, per-probe execution, diagnostics copy/share and clear.
-Probes inspect device/process/filesystem metadata; call a packaged JNI library;
-execute an APK-managed Android PIE; copy that executable into private
-directories and attempt `execve`; exercise anonymous, transitioned, file-backed
-and memfd executable mappings; and test tracing a child. Two small ARM64 Linux
-ELFs (a freestanding static syscall test and dynamically linked glibc test) are
-built with pinned CI toolchain packages, packaged with SHA-256 checksums and
-attempted. Android `linker64` and the Linux ELF interpreter are separate tests.
-PRoot, another ELF loader and QEMU are reported unsupported because none is
-included.
+The Android activity retains the independent, bounded feasibility probes and
+their diagnostics controls. The app also packages an ARM64 QEMU-Henge emulator,
+provisions a pinned Alpine kernel/initramfs and persistent raw disk, and offers
+a foreground VM service with an interactive serial console and QMP shutdown.
 
 These are experiments, not a runtime abstraction or proof of Galaxy S25
 compatibility. Results require running the APK on the target. Child execution
 is bounded and its stdout, stderr and exit status are captured. The ptrace
 probe uses a forked child and bounded waits. Native calls run in a private
 same-UID Android service process, so a native probe crash does not take down
-the diagnostic activity. There is no downloaded runtime,
-display server, application manager or layer implementation. No network,
-storage or root permissions were added. RWX mappings are not requested.
-Disabling backup avoids inadvertently backing up future private runtime data.
+the diagnostic activity. PRoot, Cortex and QEMU user-mode are not execution
+backends. The requested VM path uses system emulation and requires the Henge
+accelerator without fallback. RWX mappings are not requested. Disabling backup
+avoids inadvertently backing up private runtime data.
 
 ## Intended boundaries
 
-These are responsibilities, not implemented interfaces:
+The current vertical slice uses a common QEMU-Henge system emulator for a
+local ARM64 Linux guest:
 
-1. **Presentation:** an Android activity hosts application pixels and forwards
-   input; diagnostic UI stays separate from the eventual user experience.
-2. **Application management:** metadata, configuration, install/remove and
-   lifecycle; it calls a runtime contract rather than a concrete backend.
-3. **Runtime:** provision, execute, observe and stop processes. A native ARM64
-   Linux backend is the first candidate; Windows and CPU translation are out of
-   scope. A contract should be introduced when a real backend proves its needs.
-4. **OS layer:** a reusable ARM64 Linux root filesystem. Debian is a candidate,
-   not an adopted distribution.
-5. **Platform layer:** shared display, input and application libraries, with
-   future audio, networking and filesystem integration.
-6. **Application layer:** app binaries and metadata, with independent persistent
-   data. A real layer engine and launcher integration are future work.
+1. **Execution:** a packaged ARM64 QEMU-Henge executable is started by the
+   Android app without KVM. A foreground service owns the QEMU process and QMP
+   shutdown socket; the guest serial console provides display output and input.
+2. **Provisioning:** the app downloads pinned Alpine kernel, initramfs and
+   module-loop assets over HTTPS, resumes partial downloads, validates exact
+   sizes and SHA-256, and creates an app-private persistent raw disk.
+3. **Linux guest:** first boot enters Alpine's single-user environment on
+   `ttyAMA0`;    QEMU user networking is enabled. VM boot and package installation still
+   require physical device validation.
 
-The intended backend runs in the Android application sandbox and uses the host
-kernel; PRoot is not a VM or an isolation boundary. Probe output is evidence for
-whether specific mechanisms work on the tested device only. It does not prove
-PRoot compatibility, arbitrary Linux compatibility, a secure sandbox or
-production viability. See the [investigation](TECHNICAL-INVESTIGATION.md) and
-its explicit distinction between documented restrictions, hypotheses and
-physical-device results.
+Not yet implemented:
+
+1. **Graphical presentation:** QEMU-Henge's upstream memfd display stream and
+   QMP input must be connected to Android surfaces and touch/keyboard events.
+   Current guest interaction is through the serial terminal.
+2. **OS images:** independently versioned, shared Linux ARM64 and Windows 11
+   ARM64 base images with separate lifecycle and update/rollback policies.
+3. **Platform images:** reusable guest agents, runtime libraries/frameworks,
+   graphics/input integration and OS-specific configuration.
+4. **Application images:** independently installable application metadata,
+   dependencies, installation changes and launch configuration.
+5. **Writable data:** persistent user files, application preferences and state
+   kept separate from immutable base images.
+6. **Presentation:** Android activities present individual guest application
+   windows and forward input; window discovery/lifecycle, clipboard, launcher
+   shortcuts and DeX compatibility require a separate design.
+
+QCOW2 backing files and writable overlays are candidates, not a composable
+layer engine. Dependency conflicts, image consistency, shared-backing
+concurrency, disk growth, rollback, and independent application instances
+require implementation and validation. Windows installation media must be
+obtained by the user from legitimate sources; Nomad must not redistribute
+Microsoft media or bypass activation.
+
+The exact upstream source revisions and build inputs are pinned, but successful
+native compilation, APK packaging and target-device execution remain validation
+gates. See the [investigation](TECHNICAL-INVESTIGATION.md) and
+[third-party notices](../THIRD_PARTY_NOTICES.md). No Galaxy S25 execution claim
+is made until physical testing confirms it.

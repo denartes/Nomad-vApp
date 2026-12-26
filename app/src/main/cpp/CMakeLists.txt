@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 denartes
 cmake_minimum_required(VERSION 3.22.1)
 project(nomadprobe LANGUAGES C CXX)
 

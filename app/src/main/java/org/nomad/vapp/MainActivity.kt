@@ -1,35 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 denartes
+
 package org.nomad.vapp
 
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.text.method.ScrollingMovementMethod
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), LocalVmListener {
     private lateinit var runner: ProbeRunner
     private lateinit var executor: ExecutorService
     private lateinit var runAllButton: Button
     private lateinit var statusView: TextView
     private lateinit var probeList: LinearLayout
+    private lateinit var vmExecutor: ExecutorService
+    private lateinit var vmStatusView: TextView
+    private lateinit var vmTerminalView: TextView
+    private lateinit var vmInputView: EditText
+    private lateinit var vmProgressView: ProgressBar
+    private lateinit var vmStartButton: Button
+    private lateinit var vmStopButton: Button
+    private lateinit var vmProvisionButton: Button
+    private var vmService: LocalVmService? = null
+    private var vmBound = false
+    private var vmFiles: VmProvisioner.RuntimeFiles? = null
+    private var pendingVmStart: VmProvisioner.RuntimeFiles? = null
     private val results = linkedMapOf<String, ProbeResult>()
     private val rowViews = mutableMapOf<String, Pair<Button, TextView>>()
     private var running = false
+    private val vmServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            vmService = (binder as LocalVmService.LocalVmBinder).service()
+            vmService?.subscribe(this@MainActivity)
+            vmBound = true
+            updateVmControls()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            vmService?.unsubscribe(this@MainActivity)
+            vmService = null
+            vmBound = false
+            onVmState("VM service disconnected.")
+            updateVmControls()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         runner = ProbeRunner(applicationContext)
         executor = Executors.newSingleThreadExecutor()
+        vmExecutor = Executors.newSingleThreadExecutor()
         runAllButton = findViewById(R.id.run_all)
         statusView = findViewById(R.id.run_status)
         probeList = findViewById(R.id.probe_list)
+        vmStatusView = findViewById(R.id.vm_status)
+        vmTerminalView = findViewById(R.id.vm_terminal)
+        vmTerminalView.movementMethod = ScrollingMovementMethod()
+        vmInputView = findViewById(R.id.vm_input)
+        vmProgressView = findViewById(R.id.vm_progress)
+        vmStartButton = findViewById(R.id.vm_start)
+        vmStopButton = findViewById(R.id.vm_stop)
+        vmProvisionButton = findViewById(R.id.vm_provision)
 
         ProbeCatalog.all.forEach(::addProbeRow)
         runAllButton.setOnClickListener {
@@ -53,7 +106,190 @@ class MainActivity : Activity() {
             updateRows()
             statusView.setText(R.string.probe_disclaimer)
         }
+        vmProvisionButton.setOnClickListener { provisionGuest() }
+        vmStartButton.setOnClickListener { provisionAndStartGuest() }
+        vmStopButton.setOnClickListener { vmService?.stopVm() }
+        findViewById<Button>(R.id.vm_send).setOnClickListener {
+            val input = vmInputView.text?.toString().orEmpty()
+            vmService?.sendConsoleInput("$input\n")
+            vmInputView.text?.clear()
+        }
+        findViewById<Button>(R.id.vm_export_logs).setOnClickListener {
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/zip"
+                putExtra(Intent.EXTRA_TITLE, "nomad-vm-logs.zip")
+            }
+            startActivityForResult(intent, REQUEST_VM_LOGS)
+        }
+        bindService(
+            Intent(this, LocalVmService::class.java),
+            vmServiceConnection,
+            Context.BIND_AUTO_CREATE
+        )
         updateRows()
+        updateVmControls()
+    }
+
+    private fun provisionGuest(startAfter: Boolean = false) {
+        if (vmProgressView.visibility == android.view.View.VISIBLE) return
+        vmProgressView.visibility = android.view.View.VISIBLE
+        vmProgressView.isIndeterminate = true
+        vmProvisionButton.isEnabled = false
+        vmStartButton.isEnabled = false
+        vmExecutor.execute {
+            try {
+                val files = VmProvisioner(applicationContext).provision { progress ->
+                    runOnUiThread {
+                        vmStatusView.text = "Provisioning ${progress.component}: " +
+                            "${progress.downloaded / MEBIBYTE} / ${progress.total / MEBIBYTE} MiB"
+                    }
+                }
+                vmFiles = files
+                runOnUiThread {
+                    vmProgressView.visibility = android.view.View.GONE
+                    vmStatusView.text = "Alpine ARM64 runtime verified. Persistent guest disk ready."
+                    vmProvisionButton.isEnabled = true
+                    updateVmControls()
+                    if (startAfter) startGuest(files)
+                }
+            } catch (failure: Exception) {
+                runOnUiThread {
+                    vmProgressView.visibility = android.view.View.GONE
+                    vmStatusView.text = "Provisioning failed: " +
+                        "${failure.message ?: failure.javaClass.simpleName}. Retry to resume."
+                    vmProvisionButton.isEnabled = true
+                    updateVmControls()
+                }
+            }
+        }
+    }
+
+    private fun provisionAndStartGuest() {
+        val files = vmFiles
+        if (files == null) {
+            provisionGuest(startAfter = true)
+        } else {
+            startGuest(files)
+        }
+    }
+
+    private fun startGuest(files: VmProvisioner.RuntimeFiles) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingVmStart = files
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIFICATIONS
+            )
+            return
+        }
+        launchGuest(files)
+    }
+
+    private fun launchGuest(files: VmProvisioner.RuntimeFiles) {
+        val service = vmService
+        if (!vmBound || service == null) {
+            vmStatusView.text = "VM service is not connected yet."
+            return
+        }
+        try {
+            startForegroundService(Intent(this, LocalVmService::class.java))
+            service.startVm(files)
+            vmTerminalView.text = "Starting local ARM64 Linux VM with QEMU-Henge…\n"
+            vmInputView.isEnabled = true
+            updateVmControls()
+        } catch (failure: Exception) {
+            vmStatusView.text = "VM start failed: ${failure.message ?: failure.javaClass.simpleName}"
+        }
+    }
+
+    @Deprecated("Uses the platform permission callback for Android 13 notification access.")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_POST_NOTIFICATIONS) return
+        val files = pendingVmStart ?: return
+        pendingVmStart = null
+        if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+            vmStatusView.text =
+                "Notifications denied; the VM will run without notification updates."
+        }
+        launchGuest(files)
+    }
+
+    private fun updateVmControls() {
+        val runningVm = vmService?.isVmActive() == true
+        vmProvisionButton.isEnabled = vmBound && vmProgressView.visibility != android.view.View.VISIBLE
+        vmStartButton.isEnabled = vmBound && !runningVm &&
+            vmProgressView.visibility != android.view.View.VISIBLE
+        vmStopButton.isEnabled = vmBound && runningVm
+    }
+
+    override fun onVmState(state: String) {
+        vmStatusView.text = state
+        vmInputView.isEnabled = vmService?.isConsoleAvailable() == true
+        updateVmControls()
+    }
+
+    @Deprecated("Uses the platform document picker callback.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_VM_LOGS || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        val status = "${vmStatusView.text}\nQMP: ${vmService?.qmpStatus() ?: "unknown"}\n" +
+            "${vmService?.logStatus() ?: "Log capture status unavailable."}\n"
+        val directory = File(filesDir, "vm/logs")
+        vmExecutor.execute {
+            try {
+                val destination = checkNotNull(contentResolver.openOutputStream(uri, "wt")) {
+                    "Unable to open selected document."
+                }
+                ZipOutputStream(destination).use { zip ->
+                    zip.putNextEntry(ZipEntry("status.txt"))
+                    zip.write(status.toByteArray(Charsets.UTF_8))
+                    zip.closeEntry()
+                    for (name in listOf("guest-serial.log", "emulator.log")) {
+                        val file = File(directory, name)
+                        if (!file.isFile) continue
+                        zip.putNextEntry(ZipEntry(name))
+                        file.inputStream().use { input ->
+                            var remaining = file.length()
+                            val buffer = ByteArray(16 * 1024)
+                            while (remaining > 0) {
+                                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                                if (count < 0) break
+                                zip.write(buffer, 0, count)
+                                remaining -= count
+                            }
+                        }
+                        zip.closeEntry()
+                    }
+                }
+                runOnUiThread { Toast.makeText(this, "VM logs exported", Toast.LENGTH_SHORT).show() }
+            } catch (failure: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "VM log export failed: ${failure.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    override fun onVmOutput(text: String) {
+        val current = vmTerminalView.text.toString()
+        val combined = current + text
+        vmTerminalView.text = if (combined.length > MAX_TERMINAL_CHARACTERS) {
+            combined.takeLast(MAX_TERMINAL_CHARACTERS)
+        } else {
+            combined
+        }
+        val scroll = findViewById<ScrollView>(R.id.vm_terminal_scroll)
+        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
     private fun addProbeRow(spec: ProbeSpec) {
@@ -130,8 +366,17 @@ class MainActivity : Activity() {
     }
 
     private fun allDiagnostics(): String = buildString {
-        appendLine("Nomad vApp native Linux feasibility diagnostics")
+        appendLine("Nomad vApp diagnostics")
         appendLine("App version=${packageManager.getPackageInfo(packageName, 0).versionName}")
+        appendLine()
+        appendLine("VM execution status: ${vmStatusView.text}")
+        appendLine(
+            "VM configuration: QEMU-Henge system emulation; Henge acceleration required; " +
+                "ARM64 Alpine guest; 1 vCPU; 1024 MiB RAM; serial console"
+        )
+        appendLine("Provisioned guest disk: ${vmFiles?.disk?.absolutePath ?: "<not provisioned>"}")
+        appendLine("VM execution log:")
+        appendLine(vmTerminalView.text)
         ProbeCatalog.all.forEach { spec ->
             val result = results[spec.id]
             appendLine()
@@ -150,6 +395,19 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         executor.shutdownNow()
+        vmExecutor.shutdownNow()
+        if (vmBound) {
+            vmService?.unsubscribe(this)
+            unbindService(vmServiceConnection)
+            vmBound = false
+        }
         super.onDestroy()
+    }
+
+    companion object {
+        private const val REQUEST_POST_NOTIFICATIONS = 8202
+        private const val REQUEST_VM_LOGS = 8203
+        private const val MEBIBYTE = 1024L * 1024
+        private const val MAX_TERMINAL_CHARACTERS = 64 * 1024
     }
 }

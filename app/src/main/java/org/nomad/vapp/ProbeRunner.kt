@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 denartes
+
 package org.nomad.vapp
 
 import android.content.Context
@@ -58,15 +61,6 @@ class ProbeRunner(private val context: Context) {
         "linux-glibc" -> runLinuxElf("linux-glibc-dynamic", "LINUX_GLIBC_DYNAMIC_OK")
         "glibc-linker" -> runGlibcInterpreter()
         "android-linker" -> runAndroidLinkerExperiment()
-        "proot-loader" -> unsupportedLoader("PRoot/PRoot-compatible loader", listOf("proot"))
-        "userspace-loader" -> unsupportedLoader(
-            "userspace ELF loader",
-            listOf("elfloader", "linux-loader")
-        )
-        "qemu-user" -> unsupportedLoader(
-            "QEMU user-mode",
-            listOf("qemu-aarch64", "qemu-aarch64-static")
-        )
         else -> ProbeState.NOT_TESTED to "Unknown test identifier: ${spec.id}\n"
     }
 
@@ -257,35 +251,6 @@ class ProbeRunner(private val context: Context) {
                 "Native service PID=${nativeProbe.lastPid}\n" +
                 "System calls: child execve(interpreter, ELF)\n${integrity.second}$chmod$output"
         )
-    }
-
-    private fun unsupportedLoader(
-        name: String,
-        candidateNames: List<String>
-    ): Pair<ProbeState, String> {
-        val inspected = listOf(
-            File(context.filesDir, "bin"),
-            File(context.applicationInfo.nativeLibraryDir)
-        )
-            .map { directory -> directory to directory.listFiles().orEmpty() }
-        val found = inspected.flatMap { (_, files) ->
-            files.filter { file ->
-                candidateNames.any { candidate ->
-                    file.name.equals(candidate, ignoreCase = true) ||
-                        file.name.startsWith("$candidate.", ignoreCase = true)
-                }
-            }
-        }
-        return if (found.isEmpty()) {
-            ProbeState.UNSUPPORTED to
-                "$name is not packaged or installed. No external app or network download was attempted.\n" +
-                "Inspected: ${inspected.joinToString { (directory, files) ->
-                    "${directory.absolutePath} entries=${files.joinToString { it.name }}"
-                }}\n"
-        } else {
-            ProbeState.NOT_TESTED to
-                "Candidate found but automated invocation is not configured: ${found.joinToString()}\n"
-        }
     }
 
     private fun copyAsset(name: String): File {
