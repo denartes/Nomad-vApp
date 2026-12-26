@@ -7,6 +7,7 @@ import java.util.Base64
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 internal data class GuestCommandResult(
@@ -17,6 +18,13 @@ internal data class GuestCommandResult(
     val stdout: String get() = String(stdoutBytes, Charsets.UTF_8)
     val stderr: String get() = String(stderrBytes, Charsets.UTF_8)
 }
+
+internal data class GuestCommandTransport(
+    val uploadPath: String?,
+    val uploadRequests: List<String>,
+    val verifyRequest: String?,
+    val executeRequest: String
+)
 
 internal object AlpineInstallCommands {
     val installSystem = """
@@ -138,8 +146,10 @@ internal class GuestCommandCapture(
     private val serialFilter = SerialTextFilter()
     private val output = StringBuilder()
     private val completed = CountDownLatch(1)
+    private val uploadAckSignal = Semaphore(0)
     private val streamedOutput = ByteArrayOutputStream()
     private val streamedInput = StringBuilder()
+    private val controlLine = StringBuilder()
     @Volatile private var response: GuestCommandResult? = null
     @Volatile private var failure: RuntimeException? = null
     private var beginSearchFrom = 0
@@ -148,14 +158,20 @@ internal class GuestCommandCapture(
     private var stdoutStart = -1
     private var stderrStart = -1
     private var exitIndex = -1
+    private var uploadActive = false
+    @Volatile private var uploadAck = -1
 
     @Synchronized
     fun accept(text: String): GuestCommandResult? {
         if (completed.count == 0L) return response
         val normalized = serialFilter.accept(text).replace("\r", "")
+        if (uploadActive) {
+            acceptUploadControl(normalized)
+            if (completed.count == 0L) return response
+        }
         if (onProgress != null) return acceptStreamed(normalized)
         output.append(normalized)
-        if (output.length > maxEncodedBytes * 2 + 1024) {
+        if (stdoutStart >= 0 && output.length > maxEncodedBytes * 2 + 1024) {
             failure = IllegalStateException("Guest command response exceeded its output limit.")
             completed.countDown()
             return null
@@ -166,10 +182,24 @@ internal class GuestCommandCapture(
         if (stdoutStart < 0) {
             val begin = findMarker(beginMarker, beginSearchFrom)
             if (begin < 0) {
-                beginSearchFrom = (output.length - beginMarker.length + 1).coerceAtLeast(0)
+                if (output.length > MAX_PREAMBLE_BYTES) {
+                    val lastNewline = output.lastIndexOf("\n")
+                    if (lastNewline >= 0) {
+                        output.delete(0, lastNewline + 1)
+                        beginSearchFrom = 0
+                    } else {
+                        failure = IllegalStateException(
+                            "Guest command transfer produced an incomplete serial line."
+                        )
+                        completed.countDown()
+                    }
+                } else {
+                    beginSearchFrom = (output.length - beginMarker.length + 1).coerceAtLeast(0)
+                }
                 return null
             }
-            stdoutStart = begin + beginMarker.length
+            output.delete(0, begin)
+            stdoutStart = beginMarker.length
             stderrSearchFrom = stdoutStart
         }
         if (stderrStart < 0) {
@@ -224,6 +254,67 @@ internal class GuestCommandCapture(
             index = output.indexOf(marker, index + 1)
         }
         return index
+    }
+
+    @Synchronized
+    fun beginUpload() {
+        uploadActive = true
+    }
+
+    @Synchronized
+    fun finishUpload() {
+        uploadActive = false
+        controlLine.setLength(0)
+    }
+
+    fun awaitUploadAck(index: Int, timeoutMs: Long) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (uploadAck < index && completed.count != 0L) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) break
+            if (!uploadAckSignal.tryAcquire(remaining, TimeUnit.NANOSECONDS)) break
+        }
+        failure?.let { throw it }
+        if (uploadAck < index) {
+            throw IllegalStateException(
+                "Guest command transfer incomplete: chunk $index was not acknowledged."
+            )
+        }
+    }
+
+    private fun acceptUploadControl(text: String) {
+        for (char in text) {
+            if (char == '\n') {
+                val line = controlLine.toString().trim()
+                val ackPrefix = "NOMAD_UPLOAD_ACK_${token}_"
+                if (line.startsWith(ackPrefix)) {
+                    line.removePrefix(ackPrefix).toIntOrNull()?.let {
+                        uploadAck = maxOf(uploadAck, it)
+                        uploadAckSignal.release()
+                    }
+                } else if (line == "NOMAD_UPLOAD_FAIL_$token") {
+                    failure = IllegalStateException(
+                        "Guest command transfer verification failed: byte count or SHA-256 did not match."
+                    )
+                    completed.countDown()
+                    uploadAckSignal.release()
+                }
+                controlLine.setLength(0)
+            } else {
+                controlLine.append(char)
+                if ((controlLine.length == 1 && char == '>') ||
+                    (controlLine.length > MAX_SERIAL_LINE_BYTES && controlLine.endsWith("> "))
+                ) {
+                    failure = IllegalStateException(
+                        "Guest shell entered a continuation prompt; command transfer was incomplete."
+                    )
+                    completed.countDown()
+                    uploadAckSignal.release()
+                    return
+                }
+                if (controlLine.length > MAX_PREAMBLE_BYTES) controlLine.delete(0, controlLine.length - 1)
+            }
+        }
     }
 
     private fun acceptStreamed(text: String): GuestCommandResult? {
@@ -294,6 +385,7 @@ internal class GuestCommandCapture(
         if (completed.count == 0L) return false
         failure = IllegalStateException(reason)
         completed.countDown()
+        uploadAckSignal.release()
         return true
     }
 
@@ -302,6 +394,57 @@ internal class GuestCommandCapture(
         const val MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 
         fun newToken(): String = UUID.randomUUID().toString().replace("-", "")
+
+        fun transport(
+            token: String,
+            command: String,
+            maxOutputBytes: Int = DEFAULT_OUTPUT_BYTES,
+            streamOutput: Boolean = false
+        ): GuestCommandTransport {
+            require(token.matches(Regex("[a-f0-9]{32}"))) { "Invalid guest command token." }
+            require(command.isNotBlank() && command.toByteArray(Charsets.UTF_8).size <= MAX_TRANSFER_BYTES) {
+                "Guest command must contain 1-$MAX_TRANSFER_BYTES UTF-8 bytes."
+            }
+            val inline = runCatching {
+                if (streamOutput) streamingShellCommand(token, command)
+                else shellCommand(token, command, maxOutputBytes)
+            }.getOrNull()
+            if (inline != null && inline.toByteArray(Charsets.UTF_8).size <= MAX_SERIAL_LINE_BYTES) {
+                return GuestCommandTransport(null, emptyList(), null, inline)
+            }
+
+            val bytes = command.toByteArray(Charsets.UTF_8)
+            val path = "/tmp/nomad-command-$token"
+            val chunkCount = (bytes.size + UPLOAD_CHUNK_BYTES - 1) / UPLOAD_CHUNK_BYTES
+            val requests = ArrayList<String>(chunkCount + 1)
+            requests += "(umask 077; : > '$path') && " +
+                "printf '\\nNOMAD_UPLOAD_ACK_${token}_0\\n';\n"
+            repeat(chunkCount) { index ->
+                val start = index * UPLOAD_CHUNK_BYTES
+                val chunk = bytes.copyOfRange(start, minOf(start + UPLOAD_CHUNK_BYTES, bytes.size))
+                val encoded = Base64.getEncoder().encodeToString(chunk)
+                requests += "printf %s '$encoded' | base64 -d >> '$path' && " +
+                    "printf '\\nNOMAD_UPLOAD_ACK_${token}_${index + 1}\\n';\n"
+            }
+            val verifyAck = chunkCount + 1
+            val checksum = sha256(bytes)
+            val verify =
+                "if [ \"\$(wc -c < '$path' | tr -d ' ')\" = '${bytes.size}' ] && " +
+                    "[ \"\$(sha256sum '$path' | cut -c1-64)\" = '$checksum' ]; then " +
+                    "printf '\\nNOMAD_UPLOAD_ACK_${token}_$verifyAck\\n'; " +
+                    "else rm -f '$path'; printf '\\nNOMAD_UPLOAD_FAIL_$token\\n'; fi\n"
+            val executeCommand =
+                "sh '$path'; __nomad_rc=\$?; rm -f '$path'; exit \"\$__nomad_rc\""
+            val execute = if (streamOutput) streamingShellCommand(token, executeCommand)
+            else shellCommand(token, executeCommand, maxOutputBytes)
+            check(execute.toByteArray(Charsets.UTF_8).size <= MAX_SERIAL_LINE_BYTES) {
+                "Guest command execution envelope exceeds the serial input limit."
+            }
+            check((requests + verify).all { it.toByteArray(Charsets.UTF_8).size <= MAX_SERIAL_LINE_BYTES }) {
+                "Guest command transfer chunk exceeds the serial input limit."
+            }
+            return GuestCommandTransport(path, requests, verify, execute)
+        }
 
         fun shellCommand(
             token: String,
@@ -316,17 +459,17 @@ internal class GuestCommandCapture(
                 "Guest command output limit must be between 1 and $MAX_OUTPUT_BYTES bytes."
             }
             val command64 = Base64.getEncoder().encodeToString(command.toByteArray(Charsets.UTF_8))
-            return "__nomad_id='$token'; __nomad_cmd=\$(printf %s '$command64' | base64 -d); " +
-                "__nomad_out=/tmp/nomad-out-\$__nomad_id; " +
-                "__nomad_err=/tmp/nomad-err-\$__nomad_id; " +
-                "sh -c \"\$__nomad_cmd\" >\"\$__nomad_out\" 2>\"\$__nomad_err\"; " +
+            return "__nomad_id='$token'; __nomad_out=/tmp/o-\$__nomad_id; " +
+                "__nomad_err=/tmp/e-\$__nomad_id; " +
+                "__nomad_cmd=\$(printf %s '$command64'|base64 -d); " +
+                "sh -c \"\$__nomad_cmd\" >\$__nomad_out 2>\$__nomad_err; " +
                 "__nomad_rc=\$?; " +
-                "printf '\\n%s_BEGIN_%s\\n' NOMAD \"\$__nomad_id\"; " +
-                "head -c $maxOutputBytes \"\$__nomad_out\" | base64 | tr -d '\\n'; " +
-                "printf '\\n%s_STDERR_%s\\n' NOMAD \"\$__nomad_id\"; " +
-                "head -c $maxOutputBytes \"\$__nomad_err\" | base64 | tr -d '\\n'; " +
-                "printf '\\n%s_EXIT_%s_%s\\n' NOMAD \"\$__nomad_id\" \"\$__nomad_rc\"; " +
-                "rm -f \"\$__nomad_out\" \"\$__nomad_err\"\n"
+                "printf '\\nNOMAD_BEGIN_%s\\n' \$__nomad_id; " +
+                "head -c $maxOutputBytes \$__nomad_out|base64|tr -d '\\n'; " +
+                "printf '\\nNOMAD_STDERR_%s\\n' \$__nomad_id; " +
+                "head -c $maxOutputBytes \$__nomad_err|base64|tr -d '\\n'; " +
+                "printf '\\nNOMAD_EXIT_%s_%s\\n' \$__nomad_id \$__nomad_rc; " +
+                "rm -f \$__nomad_out \$__nomad_err\n"
         }
 
         fun streamingShellCommand(token: String, command: String): String {
@@ -348,6 +491,13 @@ internal class GuestCommandCapture(
         }
 
         private const val MAX_COMMAND_LENGTH = 2048
+        private const val MAX_SERIAL_LINE_BYTES = 1024
+        private const val UPLOAD_CHUNK_BYTES = 384
+        private const val MAX_TRANSFER_BYTES = 32 * 1024 * 1024
+        private const val MAX_PREAMBLE_BYTES = 4096
+        private fun sha256(bytes: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it) }
         private fun decodeBytes(encoded: String): ByteArray = try {
             Base64.getDecoder().decode(encoded)
         } catch (failure: IllegalArgumentException) {

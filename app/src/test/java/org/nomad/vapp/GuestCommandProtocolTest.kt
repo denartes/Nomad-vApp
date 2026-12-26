@@ -5,6 +5,7 @@ package org.nomad.vapp
 
 import java.util.Base64
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -113,9 +114,139 @@ class GuestCommandProtocolTest {
 
         assertTrue(command.contains("base64 -d"))
         assertTrue(command.contains("printf %s '"))
-        assertFalse(command.contains("NOMAD_BEGIN_$token"))
+        assertFalse(Regex("(?m)^NOMAD_BEGIN_$token$").containsMatchIn(command))
         assertFalse(command.contains("line one"))
         assertTrue(command.endsWith("\n"))
+    }
+
+    @Test
+    fun binaryBootAssetExportPreservesEveryByte() {
+        val token = "0123456789abcdef0123456789abcdef"
+        val bytes = ByteArray(65_536) { (it % 256).toByte() }
+        val encoded = Base64.getEncoder().encodeToString(bytes)
+        val capture = GuestCommandCapture(token, bytes.size)
+        val response = "NOMAD_BEGIN_$token\n$encoded\n" +
+            "NOMAD_STDERR_$token\n\nNOMAD_EXIT_${token}_0\n"
+        response.chunked(997).forEach(capture::accept)
+        val result = capture.await(1000)
+        assertTrue(bytes.contentEquals(result?.stdoutBytes))
+        assertEquals(0, result?.exitCode)
+    }
+
+    @Test
+    fun largeScriptsUseBoundedAcknowledgedChunksAndVerifyAssembledBytes() {
+        val token = "0123456789abcdef0123456789abcdef"
+        for (size in listOf(1024, 2048, 4096, 65536)) {
+            val script = "x".repeat(size)
+            val transport = GuestCommandCapture.transport(token, script)
+            assertTrue("size $size should use guest-side assembly", transport.uploadPath != null)
+            assertTrue(transport.uploadRequests.size > 1)
+            assertTrue(
+                "size $size request line exceeded the serial limit",
+                (transport.uploadRequests + listOfNotNull(transport.verifyRequest) +
+                    transport.executeRequest).all {
+                    it.toByteArray(Charsets.UTF_8).size <= 1024
+                }
+            )
+            assertTrue(transport.uploadRequests.first().contains("NOMAD_UPLOAD_ACK_${token}_0"))
+            val assembled = transport.uploadRequests.drop(1).flatMap { request ->
+                val encoded = Regex("printf %s '([A-Za-z0-9+/=]+)'")
+                    .find(request)?.groupValues?.get(1)
+                    ?: error("Missing encoded upload chunk")
+                Base64.getDecoder().decode(encoded).asList()
+            }.toByteArray()
+            assertTrue(script.toByteArray().contentEquals(assembled))
+            val expectedDigest = MessageDigest.getInstance("SHA-256").digest(assembled)
+                .joinToString("") { "%02x".format(it) }
+            val verification = checkNotNull(transport.verifyRequest)
+            assertTrue(verification.contains("wc -c"))
+            assertTrue(verification.contains(expectedDigest))
+            assertTrue(verification.contains("NOMAD_UPLOAD_ACK_${token}_"))
+            val execution = transport.executeRequest
+            val encodedCommand = Regex("printf %s '([A-Za-z0-9+/=]+)'")
+                .find(execution)?.groupValues?.get(1)
+                ?: error("Missing structured execution payload")
+            val executionCommand = String(Base64.getDecoder().decode(encodedCommand))
+            assertTrue(executionCommand.contains("sh '${transport.uploadPath}'"))
+            assertTrue(executionCommand.contains("rm -f '${transport.uploadPath}'"))
+        }
+    }
+
+    @Test
+    fun streamingInstallUsesTheSameBoundedVerifiedTransfer() {
+        val token = "0123456789abcdef0123456789abcdef"
+        val transport = GuestCommandCapture.transport(
+            token,
+            "echo installing\n".repeat(512),
+            streamOutput = true
+        )
+        assertTrue(transport.uploadPath != null)
+        assertTrue(transport.verifyRequest?.contains("sha256sum") == true)
+        assertTrue(transport.executeRequest.contains("NOMAD_PROGRESS"))
+        assertTrue(transport.executeRequest.contains("NOMAD_STREAM_EXIT"))
+        assertTrue(
+            (transport.uploadRequests + listOfNotNull(transport.verifyRequest) +
+                transport.executeRequest).all {
+                it.toByteArray(Charsets.UTF_8).size <= 1024
+            }
+        )
+    }
+
+    @Test
+    fun uploadAcknowledgementsAreFragmentTolerantAndContinuationFailsImmediately() {
+        val token = "0123456789abcdef0123456789abcdef"
+        val capture = GuestCommandCapture(token)
+        capture.beginUpload()
+        "command echo\r\nNOMAD_UPLOAD_ACK_${token}_0\r\n".chunked(3)
+            .forEach(capture::accept)
+        capture.awaitUploadAck(0, 100)
+        "NOMAD_UPLOAD_ACK_${token}_1\n".chunked(2).forEach(capture::accept)
+        capture.awaitUploadAck(1, 100)
+
+        val failed = GuestCommandCapture(token)
+        failed.beginUpload()
+        failed.accept("incomplete quote\n> ")
+        assertThrows(IllegalStateException::class.java) {
+            failed.awaitUploadAck(1, 1000)
+        }
+
+        val checksumFailure = GuestCommandCapture(token)
+        checksumFailure.beginUpload()
+        checksumFailure.accept("NOMAD_UPLOAD_FAIL_$token\n")
+        assertThrows(IllegalStateException::class.java) {
+            checksumFailure.awaitUploadAck(1, 1000)
+        }
+
+        val truncated = GuestCommandCapture(token)
+        truncated.beginUpload()
+        truncated.accept("printf %s '" + "x".repeat(1100) + "> ")
+        assertThrows(IllegalStateException::class.java) {
+            truncated.awaitUploadAck(1, 1000)
+        }
+
+        val missingAck = GuestCommandCapture(token)
+        missingAck.beginUpload()
+        val timeout = assertThrows(IllegalStateException::class.java) {
+            missingAck.awaitUploadAck(1, 5)
+        }
+        assertTrue(timeout.message.orEmpty().contains("not acknowledged"))
+
+        val cancelled = GuestCommandCapture(token)
+        cancelled.beginUpload()
+        val cancellationFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val waiter = Thread {
+            try {
+                cancelled.awaitUploadAck(1, 60_000)
+            } catch (failure: Throwable) {
+                cancellationFailure.set(failure)
+            }
+        }
+        waiter.start()
+        Thread.sleep(10)
+        cancelled.abort("Transfer cancelled.")
+        waiter.join(1000)
+        assertFalse(waiter.isAlive)
+        assertTrue(cancellationFailure.get()?.message.orEmpty().contains("Transfer cancelled"))
     }
 
     @Test
@@ -127,7 +258,7 @@ class GuestCommandProtocolTest {
             )
         }
         val capture = GuestCommandCapture("0123456789abcdef0123456789abcdef", 8)
-        capture.accept("x".repeat(1100))
+        capture.accept("x".repeat(5000))
         assertThrows(IllegalStateException::class.java) {
             capture.await(10)
         }

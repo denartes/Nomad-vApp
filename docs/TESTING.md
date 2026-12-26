@@ -44,7 +44,10 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    guest sees SLIRP's `10.0.2.3` DNS while exported diagnostics identify
    Android's upstream resolver.
 6. After normal-userspace readiness only, choose **Recover / install**. Nomad
-   first loads ext4 and checks existing partitions read-only with `noload`.
+   transfers the recovery script in acknowledged serial lines of at most 1024 bytes,
+   verifies the assembled byte count and SHA-256, then loads ext4 and checks
+   existing partitions read-only with `noload`. Confirm no BusyBox `>` continuation
+   prompt appears and a missing chunk or checksum mismatch fails promptly.
    If it finds an Alpine root, confirm it exports the installed kernel and
    initramfs without running setup-disk or changing guest files. On a fresh,
    blank disk only, confirm the destructive sys install. Any existing

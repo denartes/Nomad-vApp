@@ -165,11 +165,12 @@ class LocalVmService : Service() {
             progressListener
         )
         try {
-            val request = if (streamOutput) {
-                GuestCommandCapture.streamingShellCommand(token, command)
-            } else {
-                GuestCommandCapture.shellCommand(token, command, maxOutputBytes)
-            }
+            val transport = GuestCommandCapture.transport(
+                token,
+                command,
+                maxOutputBytes,
+                streamOutput
+            )
             synchronized(lock) {
                 check(bootTracker?.phase == VmBootTracker.Phase.READY && !stopping) {
                     "Guest command execution requires a ready guest."
@@ -182,10 +183,35 @@ class LocalVmService : Service() {
             Thread({
                 val result = try {
                     if (streamOutput) beginCommandProgressLog(resultLogName)
-                    synchronized(lock) {
-                        if (!capture.isComplete() && !stopping) sendConsoleInput(request)
+                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                    if (transport.uploadPath != null) {
+                        capture.beginUpload()
+                        transport.uploadRequests.forEachIndexed { index, request ->
+                            sendGuestCommandInput(capture, request)
+                            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                            check(remainingMs > 0) {
+                                "Guest command transfer timed out before chunk $index was acknowledged."
+                            }
+                            capture.awaitUploadAck(
+                                index,
+                                minOf(UPLOAD_ACK_TIMEOUT_MS, remainingMs)
+                            )
+                        }
+                        val verifyRequest = checkNotNull(transport.verifyRequest)
+                        sendGuestCommandInput(capture, verifyRequest)
+                        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                        check(remainingMs > 0) {
+                            "Guest command transfer timed out during checksum verification."
+                        }
+                        capture.awaitUploadAck(
+                            transport.uploadRequests.size,
+                            minOf(UPLOAD_ACK_TIMEOUT_MS, remainingMs)
+                        )
+                        capture.finishUpload()
                     }
-                    val response = capture.await(timeoutMs)
+                    sendGuestCommandInput(capture, transport.executeRequest)
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                    val response = capture.await(remainingMs.coerceAtLeast(1))
                         ?: error("Guest command timed out after ${timeoutMs / 1000} seconds.")
                     if (recordResult) {
                         if (streamOutput) {
@@ -199,6 +225,7 @@ class LocalVmService : Service() {
                     }
                     Result.success(response)
                 } catch (failure: Exception) {
+                    capture.abort(failure.message ?: "Guest command failed.")
                     if (streamOutput) {
                         appendCommandProgress(
                             resultLogName,
@@ -207,6 +234,18 @@ class LocalVmService : Service() {
                         )
                     }
                     sendConsoleInput("\u0003")
+                    transport.uploadPath?.let { path ->
+                        if (!stopping) {
+                            try {
+                                Thread.sleep(100)
+                                sendConsoleInput(
+                                    "rm -f '$path' '/tmp/o-$token' '/tmp/e-$token'\n"
+                                )
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                            }
+                        }
+                    }
                     if (stopVmOnFailure && !stopping) stopVm()
                     Result.failure(failure)
                 } finally {
@@ -223,6 +262,17 @@ class LocalVmService : Service() {
             }
             notifyCommandStateChanged()
             onComplete(Result.failure(failure))
+        }
+    }
+
+    private fun sendGuestCommandInput(capture: GuestCommandCapture, request: String) {
+        synchronized(lock) {
+            check(!capture.isComplete() && !stopping) {
+                "Guest command was cancelled before the request could be sent."
+            }
+            val output = checkNotNull(consoleInput) { "Guest serial console is not connected." }
+            output.write(request.toByteArray(StandardCharsets.UTF_8))
+            output.flush()
         }
     }
 
@@ -997,6 +1047,7 @@ class LocalVmService : Service() {
         private const val COMMAND_TIMEOUT_MS = 300_000L
         private const val INSTALL_TIMEOUT_MS = 900_000L
         private const val INSTALL_EXPORT_TIMEOUT_MS = 180_000L
+        private const val UPLOAD_ACK_TIMEOUT_MS = 10_000L
         private const val INSTALL_OUTPUT_LIMIT = 4 * 1024 * 1024
         private const val INSTALL_KERNEL_FILE_LIMIT = 16 * 1024 * 1024
         private const val INSTALL_INITRAMFS_FILE_LIMIT = 32 * 1024 * 1024
