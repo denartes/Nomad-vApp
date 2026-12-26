@@ -43,8 +43,12 @@ format it, install a persistent root filesystem, or demonstrate application
 installation/state surviving a restart.
 
 The guest kernel is an Alpine AArch64 EFI zboot image. The pinned QEMU ARM64
-direct loader contains zboot decompression support, but actual guest boot and
-modloop discovery still require device verification.
+direct loader contains zboot decompression support. The modloop is attached as
+the second virtio block device and the kernel command line now identifies it
+as `modloop=/dev/vdb`; this is a targeted fix for the prior configuration,
+which attached the image without naming it to Alpine's initramfs. Whether this
+resolves the reported modloop mount error remains unverified until the serial
+boot log from a physical device confirms a successful mount.
 
 Qodroid revision `4418b631946ebb11e3e6df3f8fb8f025d6abbee1` uses the
 same Henge revision with `virt,gic-version=3,its=off,virtualization=off` and

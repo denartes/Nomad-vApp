@@ -148,7 +148,10 @@ class MainActivity : Activity(), LocalVmListener {
                 vmFiles = files
                 runOnUiThread {
                     vmProgressView.visibility = android.view.View.GONE
-                    vmStatusView.text = "Alpine ARM64 runtime verified. Persistent guest disk ready."
+                    vmStatusView.text = "Alpine ARM64 runtime verified. Guest disk: " +
+                        "${files.disk.length() / MEBIBYTE} MiB; " +
+                        "${files.disk.parentFile?.usableSpace?.div(MEBIBYTE) ?: "unknown"} " +
+                        "MiB available on device."
                     vmProvisionButton.isEnabled = true
                     updateVmControls()
                     if (startAfter) startGuest(files)
@@ -374,7 +377,12 @@ class MainActivity : Activity(), LocalVmListener {
             "VM configuration: QEMU-Henge system emulation; Henge acceleration required; " +
                 "ARM64 Alpine guest; 1 vCPU; 1024 MiB RAM; serial console"
         )
-        appendLine("Provisioned guest disk: ${vmFiles?.disk?.absolutePath ?: "<not provisioned>"}")
+        val disk = vmFiles?.disk
+        appendLine(
+            "Provisioned guest disk: ${disk?.absolutePath ?: "<not provisioned>"}; " +
+                "capacity=${disk?.length()?.div(MEBIBYTE) ?: "unknown"} MiB; " +
+                "available=${disk?.parentFile?.usableSpace?.div(MEBIBYTE) ?: "unknown"} MiB"
+        )
         appendLine("VM execution log:")
         appendLine(vmTerminalView.text)
         ProbeCatalog.all.forEach { spec ->

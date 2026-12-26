@@ -153,6 +153,7 @@ class LocalVmService : Service() {
     private fun runVm(emulator: File, files: VmProvisioner.RuntimeFiles) {
         val socketFile = File(cacheDir, "qmp-${AndroidProcess.myPid()}.sock")
         var finalState: String? = null
+        var diskLock: GuestDiskLock? = null
         socketFile.delete()
         qmpPath = socketFile
         val command = listOf(
@@ -165,7 +166,7 @@ class LocalVmService : Service() {
             "-kernel", files.kernel.absolutePath,
             "-initrd", files.initramfs.absolutePath,
             "-append",
-            "console=ttyAMA0,115200 modules=virtio_blk,virtio_net,virtio_mmio ip=dhcp " +
+            "$ALPINE_KERNEL_ARGUMENTS " +
                 "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
             "-drive", "if=none,id=guestdisk,file=${files.disk.absolutePath},format=raw",
             "-device", "virtio-blk-device,drive=guestdisk",
@@ -199,6 +200,7 @@ class LocalVmService : Service() {
             builder.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
             builder.environment()["QEMU_AUDIO_DRV"] = "aaudio"
             guestDnsServer()?.let { builder.environment()["SLIRP_DNS_SERVER"] = it }
+            diskLock = GuestDiskLock.acquire(files.disk)
             val child = synchronized(lock) {
                 if (stopping) {
                     null
@@ -246,14 +248,35 @@ class LocalVmService : Service() {
             Log.e(TAG, "Unable to run QEMU-Henge VM", failure)
             finalState = "VM failed: ${failure.message ?: failure.javaClass.simpleName}"
         } finally {
+            val runningProcess = synchronized(lock) {
+                process?.takeIf { it.isAlive }?.also { it.destroyForcibly() }
+            }
+            if (runningProcess != null) {
+                try {
+                    if (!runningProcess.waitFor(PROCESS_STOP_SECONDS, TimeUnit.SECONDS)) {
+                        Log.e(TAG, "QEMU did not exit after forced termination.")
+                    }
+                } catch (failure: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    Log.e(TAG, "Interrupted while waiting for QEMU to exit.", failure)
+                }
+            }
             synchronized(lock) {
-                process?.takeIf { it.isAlive }?.destroyForcibly()
                 process = null
                 starting = false
                 consoleInput = null
-                qmpSocket?.close()
+                try {
+                    qmpSocket?.close()
+                } catch (failure: Exception) {
+                    Log.e(TAG, "Unable to close QMP socket", failure)
+                }
                 qmpSocket = null
                 qmpConnected = false
+            }
+            try {
+                diskLock?.close()
+            } catch (failure: Exception) {
+                Log.e(TAG, "Unable to release guest disk lock", failure)
             }
             socketFile.delete()
             qmpPath = null
@@ -517,5 +540,8 @@ class LocalVmService : Service() {
         private const val BOOT_TIMEOUT_MS = 180_000L
         private const val MAX_PENDING_CONSOLE = 64 * 1024
         private const val CONSOLE_UPDATE_INTERVAL_MS = 100L
+        internal const val ALPINE_KERNEL_ARGUMENTS =
+            "console=ttyAMA0,115200 modules=virtio_blk,virtio_net,virtio_mmio " +
+                "ip=dhcp modloop=/dev/vdb"
     }
 }

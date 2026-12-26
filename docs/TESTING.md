@@ -23,13 +23,25 @@ Install the workflow APK and use its controls directly (no ADB is needed):
    SELinux context where accessible, paths, `/proc` restrictions and relevant
    mount entries.
 3. Provision the Alpine guest from the VM controls. Record each downloaded
-   asset's verification result and provisioning error, if any.
+   asset's verification result and provisioning error, if any. Confirm the UI
+   reports the logical guest disk capacity and remaining device storage. Repeat
+   provisioning and confirm the existing disk is unchanged; an unexpected-size
+   disk must be preserved with an error, not replaced.
 4. Start the VM, enter credentials if the console requests login, and wait
    for the shell handshake. Execute `uname -a`, `cat /etc/os-release`,
-   `free -m`, and `echo NOMAD_VM_ALIVE`. Check network access and test disk
-   persistence across a controlled shutdown and restart. The attached blank
-   disk is not automatically formatted or mounted.
-5. Confirm cleanup after normal shutdown and forced termination; share APK
+   `free -m`, and `echo NOMAD_VM_ALIVE`. Confirm the serial log shows that
+   `/dev/vdb` was mounted as the modloop; the `modloop=/dev/vdb` boot argument
+   is a build change, not evidence that the earlier mount failure is resolved.
+   Check DHCP, DNS, outbound TCP and HTTPS. User-mode networking has no host
+   port forwarding by default. Confirm connectivity after changing Wi-Fi or
+   mobile data, including after restarting the guest if needed.
+5. The writable `/dev/vda` disk is currently blank from Alpine's perspective:
+   it is not formatted, mounted, or configured as a persistent root. Therefore
+   guest files and packages do not yet survive restart. Do not report storage,
+   `apk` installation/removal, or package persistence as accepted until a
+   persistent guest filesystem and package workflow have been implemented and
+   verified.
+6. Confirm cleanup after normal shutdown and forced termination; share APK
    version, device build and exported VM logs. The export contains guest
    serial output and emulator stderr and may contain private guest data.
    Logs are retained for the latest run and replaced at the next start. Do not claim success until

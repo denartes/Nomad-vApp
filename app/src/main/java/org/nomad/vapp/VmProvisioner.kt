@@ -5,12 +5,54 @@ package org.nomad.vapp
 
 import android.content.Context
 import android.os.Build
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+
+internal class GuestDiskLock private constructor(
+    private val channel: FileChannel,
+    private val lock: FileLock
+) : Closeable {
+    override fun close() {
+        try {
+            lock.release()
+        } finally {
+            channel.close()
+        }
+    }
+
+    companion object {
+        fun acquire(disk: File): GuestDiskLock {
+            val lockFile = File(disk.parentFile, "${disk.name}.lock")
+            val channel = FileChannel.open(
+                lockFile.toPath(),
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE
+            )
+            try {
+                val lock = try {
+                    channel.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    null
+                }
+                checkNotNull(lock) { "Guest disk is already being provisioned or used by a VM." }
+                return GuestDiskLock(channel, lock)
+            } catch (failure: Exception) {
+                channel.close()
+                throw failure
+            }
+        }
+    }
+}
 
 internal fun fileMatchesPinnedDigest(file: File, expectedBytes: Long, expectedSha256: String): Boolean {
     if (!file.isFile || file.length() != expectedBytes) return false
@@ -62,15 +104,7 @@ class VmProvisioner(private val context: Context) {
         val kernel = download(directory, KERNEL, onProgress)
         val initramfs = download(directory, INITRAMFS, onProgress)
         val modloop = download(directory, MODLOOP, onProgress)
-        val disk = File(directory, "guest-data.raw")
-        if (!disk.isFile || disk.length() != DISK_SIZE_BYTES) {
-            val temporary = File(directory, "guest-data.raw.part")
-            RandomAccessFile(temporary, "rw").use { file ->
-                file.setLength(DISK_SIZE_BYTES)
-                file.fd.sync()
-            }
-            check(temporary.renameTo(disk)) { "Unable to install persistent guest disk." }
-        }
+        val disk = provisionPersistentDisk(directory, DISK_SIZE_BYTES)
         return RuntimeFiles(kernel, initramfs, modloop, disk)
     }
 
@@ -198,4 +232,40 @@ class VmProvisioner(private val context: Context) {
             "fb554a7704d5abbb7a8f2dcd8d6b09f67ceaef86a1ffa5576a9dc6a1a65ec320"
         )
     }
+}
+
+internal fun provisionPersistentDisk(directory: File, expectedBytes: Long): File {
+    require(expectedBytes > 0) { "Guest disk capacity must be positive." }
+    val disk = File(directory, "guest-data.raw")
+    GuestDiskLock.acquire(disk).use {
+        if (disk.exists()) {
+            check(disk.isFile && disk.length() == expectedBytes) {
+                "Existing guest disk has an unexpected size; it was preserved. " +
+                    "Back it up or remove it explicitly before provisioning another disk."
+            }
+            return disk
+        }
+
+        val partial = File(directory, "${disk.name}.part")
+        if (partial.exists()) {
+            check(partial.isFile && partial.delete()) {
+                "Unable to remove incomplete guest disk provisioning data."
+            }
+        }
+        try {
+            RandomAccessFile(partial, "rw").use { file ->
+                file.setLength(expectedBytes)
+                file.fd.sync()
+            }
+            check(partial.length() == expectedBytes) {
+                "Unable to provision the requested guest disk capacity."
+            }
+            check(!disk.exists()) { "An existing guest disk was preserved." }
+            Files.move(partial.toPath(), disk.toPath())
+        } catch (failure: Exception) {
+            partial.delete()
+            throw failure
+        }
+    }
+    return disk
 }

@@ -27,10 +27,16 @@ local ARM64 Linux guest:
    shutdown socket; the guest serial console provides display output and input.
 2. **Provisioning:** the app downloads pinned Alpine kernel, initramfs and
    module-loop assets over HTTPS, resumes partial downloads, validates exact
-   sizes and SHA-256, and creates an app-private persistent raw disk.
-3. **Linux guest:** first boot enters Alpine's single-user environment on
-   `ttyAMA0`;    QEMU user networking is enabled. VM boot and package installation still
-   require physical device validation.
+   sizes and SHA-256, and creates an app-private persistent raw disk. Disk
+   creation is atomic; an existing disk with an unexpected size is preserved
+   and reported instead of being replaced. A process file lock prevents
+   provisioning while QEMU owns the disk.
+3. **Linux guest:** the kernel command line identifies `/dev/vdb` as the
+   read-only modloop device; `/dev/vda` is the writable guest disk. QEMU user
+   networking is enabled without host port forwarding. Guest boot, modloop
+   mounting, internet access, and package installation still require physical
+   device validation. The writable disk is not yet formatted or mounted by
+   the guest, so guest files and packages are not yet persistent.
 
 Not yet implemented:
 
@@ -55,6 +61,16 @@ concurrency, disk growth, rollback, and independent application instances
 require implementation and validation. Windows installation media must be
 obtained by the user from legitimate sources; Nomad must not redistribute
 Microsoft media or bypass activation.
+
+The proposed image boundary is an immutable OS base, an OS-specific platform
+image, optional application images, and a separate writable user-data image.
+Changes should be merged into a derived image only after validating package
+dependencies and filesystem semantics for that OS; independent application
+overlays must not be assumed to compose. The current Alpine netboot initramfs
+and blank writable disk do not yet implement those layers, an installed root
+filesystem, or a guest management agent. A future agent should use a private
+virtio-serial channel with framed structured requests and responses rather
+than treating console text as a stable management protocol.
 
 The exact upstream source revisions and build inputs are pinned, but successful
 native compilation, APK packaging and target-device execution remain validation
